@@ -282,7 +282,8 @@ const QR_SOCIAL_PLATFORMS = [
   { id: 'bluesky', label: 'Bluesky', icon: 'share-2', color: 'hover:border-sky-300 hover:bg-sky-50' },
   { id: 'pinterest', label: 'Pinterest', icon: 'heart', color: 'hover:border-rose-300 hover:bg-rose-50' },
   { id: 'youtube', label: 'YouTube Post', icon: 'youtube', color: 'hover:border-red-300 hover:bg-red-50' },
-  { id: 'twitter', label: 'Twitter / X', icon: 'twitter', color: 'hover:border-sky-300 hover:bg-sky-50' }
+  { id: 'twitter', label: 'Twitter / X', icon: 'twitter', color: 'hover:border-sky-300 hover:bg-sky-50' },
+  { id: 'patreon', label: 'Patreon Quip', icon: 'heart', color: 'hover:border-[#ff424d] hover:bg-rose-50' }
 ];
 
 const TRAFFIC_BOT_RULES = [
@@ -1488,6 +1489,7 @@ function App() {
     pinterest: 'published_pinterest_at',
     flipboard: 'published_flipboard_at',
     twitter: 'published_twitter_at',
+    patreon: 'published_patreon_at',
     unplash: 'published_unplash_at'
   };
 
@@ -2652,7 +2654,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         ? alreadyTracked
           ? `Downloaded ${completed} of ${photos.length} photos; ${failed} failed. The previous successful set remains tracked.`
           : `Downloaded ${completed} of ${photos.length} photos; ${failed} failed. This set is not marked complete.`
-        : `Downloaded all ${completed} photos. This location is now tracked as Maps-ready.`);
+        : `Downloaded all ${completed} photos. This location is now Maps-ready. Remember to share the same photos as a Patreon Quip.`);
     } catch (error) {
       if (claimed) {
         const { error: rollbackError } = await supabaseClient
@@ -2684,7 +2686,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
-  const copyMapsPhotoCaption = async (place) => {
+  const copyMapsPhotoCaption = async (place, { showToast = true } = {}) => {
     const caption = getMapsPhotoCaption(place);
     const copyWithDocumentCommand = () => {
       const textarea = document.createElement('textarea');
@@ -2709,7 +2711,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
       } else {
         copyWithDocumentCommand();
       }
-      triggerToast('Description, My Journal credit, and gallery link copied.');
+      if (showToast) triggerToast('Description, My Journal credit, and gallery link copied.');
+      return true;
     } catch (error) {
       logClientError(error, {
         errorType: 'Google Maps photo contribution',
@@ -2721,8 +2724,35 @@ const REFRESH_INTERVAL_SECONDS = 600;
           place_name: String(place?.place_name || '')
         }
       });
-      triggerToast('Could not copy the photo credit.');
+      if (showToast) triggerToast('Could not copy the photo credit.');
+      return false;
     }
+  };
+
+  const openMapsPhotoPatreonQuip = async (place) => {
+    const popup = window.open('https://www.patreon.com/MyJournal/posts/', '_blank', 'width=850,height=750,scrollbars=yes,resizable=yes');
+    const copied = await copyMapsPhotoCaption(place, { showToast: false });
+
+    if (!popup) {
+      logClientError(new Error('The Patreon Quip window was blocked by the browser.'), {
+        errorType: 'Google Maps photo contribution',
+        source: '/google-maps-photo-contribution',
+        context: {
+          task: 'maps-photo-contribution',
+          action: 'open-patreon-quip',
+          location_id: String(place?.id || ''),
+          place_name: String(place?.place_name || '')
+        }
+      });
+      triggerToast(copied
+        ? 'Caption copied. Allow pop-ups for this site, then open Patreon to create the Quip.'
+        : 'Allow pop-ups for this site, then open Patreon and copy the location caption.');
+      return;
+    }
+
+    triggerToast(copied
+      ? 'Patreon opened. Caption copied; attach the downloaded location photos and choose Create → Quip.'
+      : 'Patreon opened. Attach the downloaded location photos and copy the caption, then choose Create → Quip.');
   };
 
   const generateAndDownloadLocationQr = async (place, { allowExistingQr = false } = {}) => {
@@ -2843,7 +2873,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
       bluesky: 300,
       pinterest: 500,
       youtube: 500,
-      twitter: 280
+      twitter: 280,
+      // Patreon Quips have no strict character limit; keep the full caption.
+      patreon: Number.POSITIVE_INFINITY
     };
     const maxLength = limits[platform] || 280;
     const splitCharacters = (value) => (typeof Intl.Segmenter === 'function'
@@ -2906,6 +2938,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
       case 'twitter':
         destination = `https://twitter.com/intent/tweet?text=${encodedCaption}`;
         break;
+      case 'patreon':
+        destination = 'https://www.patreon.com/MyJournal/posts/';
+        break;
       default:
         return;
     }
@@ -2963,14 +2998,18 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     try {
       await captionCopy;
-      triggerToast(`${platform} opened. Caption copied; attach ${qrSharePayload.filename} before posting.`);
+      triggerToast(platform === 'patreon'
+        ? `Patreon opened. Caption copied; attach ${qrSharePayload.filename}, then choose Create → Quip.`
+        : `${platform} opened. Caption copied; attach ${qrSharePayload.filename} before posting.`);
     } catch (error) {
       logClientError(error, {
         errorType: 'Location QR sharing',
         source: '/qr-code-sharing',
         context: { task: 'location-qr-sharing', action: 'copy-caption', platform, location_id: String(place.id || ''), place_name: placeName }
       });
-      triggerToast(`${platform} opened. Attach ${qrSharePayload.filename} and copy the caption from this window.`);
+      triggerToast(platform === 'patreon'
+        ? `Patreon opened. Attach ${qrSharePayload.filename} and copy the caption, then choose Create → Quip.`
+        : `${platform} opened. Attach ${qrSharePayload.filename} and copy the caption from this window.`);
     }
   };
 
@@ -3146,6 +3185,157 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const shortened = description.slice(0, maxLength - 1);
     const lastSpace = shortened.lastIndexOf(' ');
     return `${(lastSpace > 0 ? shortened.slice(0, lastSpace) : shortened).trim()}…`;
+  };
+
+  const getPatreonPostText = (place) => {
+    const article = place?.ai_article || {};
+    const placeName = place?.place_name || 'Sri Lanka';
+    const title = String(article.title || '').trim()
+      || String(article.seo_title || '').trim()
+      || `${placeName} — Island Vignettes: A Sri Lankan Journal`;
+    const intro = String(article.seo_intro || article.why_visit?.summary || '').trim();
+    const story = String(article.story || article.description || '').trim();
+    const history = String(article.history || '').trim();
+    const highlights = Array.isArray(article.highlights)
+      ? article.highlights.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const sections = [title];
+
+    if (intro && intro !== story) sections.push(intro);
+    if (story) sections.push(story);
+    if (history && history !== story) sections.push(`History & Local Heritage\n${history}`);
+    if (highlights.length > 0) sections.push(`Expedition Highlights\n${highlights.map((item) => `• ${item}`).join('\n')}`);
+
+    const galleryUrl = generateGalleryLink(placeName);
+    if (galleryUrl) sections.push(`Explore the photo gallery\n${galleryUrl}`);
+
+    const postText = sections.filter(Boolean).join('\n\n').trim();
+    if (!story && !history && highlights.length === 0) {
+      throw new Error(`No full article is available for ${placeName}. Generate or save its article before preparing a Patreon post.`);
+    }
+    return postText;
+  };
+
+  const handlePatreonShare = async (place, event) => {
+    event?.preventDefault();
+    event?.stopPropagation();
+    if (!place) return;
+
+    const shareKey = `${place.id}-patreon`;
+    if (activeSharesRef.current.has(shareKey)) return;
+    if (!place.cover_photo_url) {
+      triggerToast(`Add a cover photo for ${place.place_name || 'this location'} before preparing its Patreon post.`);
+      return;
+    }
+    if (place.published_patreon_at) {
+      triggerToast('Patreon post already prepared for this location.');
+      return;
+    }
+
+    let postText;
+    try {
+      postText = getPatreonPostText(place);
+    } catch (error) {
+      triggerToast(error.message);
+      logClientError(error, {
+        errorType: 'Patreon post sharing',
+        source: '/social/patreon',
+        context: { task: 'social-share', action: 'prepare-post', location_id: String(place.id || ''), place_name: place.place_name || '' }
+      });
+      return;
+    }
+
+    activeSharesRef.current.add(shareKey);
+    try {
+      // Start both browser actions during the click gesture: browsers may block
+      // a popup or clipboard write if it is delayed behind a database request.
+      const copyWithDocumentCommand = () => {
+        const textarea = document.createElement('textarea');
+        textarea.value = postText;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand('copy');
+        textarea.remove();
+        if (!copied) throw new Error('Clipboard write was blocked.');
+        return true;
+      };
+
+      let copyPromise;
+      try {
+        copyPromise = navigator.clipboard?.writeText
+          ? navigator.clipboard.writeText(postText).then(() => true).catch(() => copyWithDocumentCommand())
+          : Promise.resolve(copyWithDocumentCommand());
+      } catch {
+        try {
+          copyPromise = Promise.resolve(copyWithDocumentCommand());
+        } catch (error) {
+          copyPromise = Promise.reject(error);
+        }
+      }
+
+      if (place.cover_photo_url) void downloadCoverImage(place.cover_photo_url, place.place_name);
+      const popup = window.open(
+        'https://www.patreon.com/posts/new',
+        'patreon-post-composer',
+        'width=1000,height=850,scrollbars=yes,resizable=yes'
+      );
+
+      if (!popup) {
+        await copyPromise.catch((error) => {
+          logClientError(error, {
+            errorType: 'Patreon post sharing',
+            source: '/social/patreon',
+            context: { task: 'social-share', action: 'copy-article', location_id: String(place.id || ''), place_name: place.place_name || '' }
+          });
+        });
+        triggerToast('Patreon was blocked by the browser. Allow pop-ups and click Patreon again; the article was copied if clipboard access was allowed.');
+        logClientError(new Error('The Patreon post composer was blocked by the browser.'), {
+          errorType: 'Patreon post sharing',
+          source: '/social/patreon',
+          context: { task: 'social-share', action: 'open-composer', location_id: String(place.id || ''), place_name: place.place_name || '' }
+        });
+        return;
+      }
+
+      let copied = false;
+      try {
+        copied = await copyPromise;
+      } catch (error) {
+        logClientError(error, {
+          errorType: 'Patreon post sharing',
+          source: '/social/patreon',
+          context: { task: 'social-share', action: 'copy-article', location_id: String(place.id || ''), place_name: place.place_name || '' }
+        });
+      }
+
+      try {
+        await updateSupabasePostStatus(place.id, 'patreon');
+      } catch (error) {
+        logClientError(error, {
+          errorType: 'Patreon post sharing',
+          source: '/social/patreon',
+          context: { task: 'social-share', action: 'save-status', location_id: String(place.id || ''), place_name: place.place_name || '' }
+        });
+        triggerToast(`Patreon opened${copied ? ' and the article was copied' : ''}, but its status could not be saved. Check the Patreon database setup.`);
+        return;
+      }
+
+      triggerToast(copied
+        ? 'Patreon composer opened. Full article copied; upload the downloaded cover photo before publishing.'
+        : 'Patreon composer opened and the cover photo download started, but the article could not be copied.');
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Patreon post sharing',
+        source: '/social/patreon',
+        context: { task: 'social-share', action: 'open-composer', location_id: String(place.id || ''), place_name: place.place_name || '' }
+      });
+      triggerToast(`Could not prepare the Patreon post: ${error.message || 'Unknown error.'}`);
+    } finally {
+      activeSharesRef.current.delete(shareKey);
+    }
   };
 
   // --- META (FACEBOOK/INSTAGRAM/THREADS) ---
@@ -7813,7 +8003,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         </div>
 
                         {/* Action Footer: Social Share Buttons (2 Rows x 4 Columns) */}
-                        <div className="p-3 border-t border-slate-50 bg-slate-50/50 grid grid-cols-4 gap-1.5">
+                        <div className="p-3 border-t border-slate-50 bg-slate-50/50 grid grid-cols-3 gap-1.5">
                           {/* 1. Instagram */}
                           <button
                             onClick={(e) => {
@@ -8030,10 +8220,32 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                             </span>
                           </button>
 
+                          {/* 9. Patreon manual post composer */}
+                          <button
+                            type="button"
+                            onClick={(e) => void handlePatreonShare(p, e)}
+                            title={p.published_patreon_at
+                              ? 'Patreon composer already prepared for this location'
+                              : 'Copy the full article, download its cover photo, and open the Patreon post composer'}
+                            className={`flex flex-col items-center justify-center gap-1 py-2 text-black border rounded-xl hover:bg-[#ff424d] hover:text-white transition-all shadow-sm group relative ${p.published_patreon_at
+                              ? 'border-emerald-500 bg-emerald-50/50 shadow-sm shadow-emerald-100'
+                              : 'border-slate-200 bg-white'
+                              }`}
+                          >
+                            {p.published_patreon_at && (
+                              <span className="absolute top-1 right-1 flex h-1.5 w-1.5">
+                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                                <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
+                              </span>
+                            )}
+                            <Icon name="heart" className="w-3.5 h-3.5 text-[#ff424d] group-hover:text-white transition-colors" />
+                            <span className="text-[7px] font-black uppercase tracking-tighter">Patreon</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => setMapsPhotoContributionPlace(p)}
-                            className={`col-span-4 flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 shadow-sm transition-colors ${mapsPhotoComplete
+                            className={`col-span-3 flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 shadow-sm transition-colors ${mapsPhotoComplete
                               ? 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
                               : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                               }`}
@@ -10687,6 +10899,15 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <Icon name="map-pin" className="h-3.5 w-3.5" />
                     Open Maps
                   </a>
+                  <button
+                    type="button"
+                    onClick={() => void openMapsPhotoPatreonQuip(mapsPhotoContributionPlace)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 hover:border-rose-300 hover:bg-rose-100"
+                    title="Open Patreon to create a Quip with the photos downloaded for Google Maps"
+                  >
+                    <Icon name="heart" className="h-3.5 w-3.5 text-[#ff424d]" />
+                    Patreon Quip
+                  </button>
                 </div>
               </div>
 
