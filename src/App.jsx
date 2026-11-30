@@ -282,8 +282,7 @@ const QR_SOCIAL_PLATFORMS = [
   { id: 'bluesky', label: 'Bluesky', icon: 'share-2', color: 'hover:border-sky-300 hover:bg-sky-50' },
   { id: 'pinterest', label: 'Pinterest', icon: 'heart', color: 'hover:border-rose-300 hover:bg-rose-50' },
   { id: 'youtube', label: 'YouTube Post', icon: 'youtube', color: 'hover:border-red-300 hover:bg-red-50' },
-  { id: 'twitter', label: 'Twitter / X', icon: 'twitter', color: 'hover:border-sky-300 hover:bg-sky-50' },
-  { id: 'patreon', label: 'Patreon Quip', icon: 'heart', color: 'hover:border-[#ff424d] hover:bg-rose-50' }
+  { id: 'twitter', label: 'Twitter / X', icon: 'twitter', color: 'hover:border-sky-300 hover:bg-sky-50' }
 ];
 
 const TRAFFIC_BOT_RULES = [
@@ -2873,9 +2872,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       bluesky: 300,
       pinterest: 500,
       youtube: 500,
-      twitter: 280,
-      // Patreon Quips have no strict character limit; keep the full caption.
-      patreon: Number.POSITIVE_INFINITY
+      twitter: 280
     };
     const maxLength = limits[platform] || 280;
     const splitCharacters = (value) => (typeof Intl.Segmenter === 'function'
@@ -2938,9 +2935,6 @@ const REFRESH_INTERVAL_SECONDS = 600;
       case 'twitter':
         destination = `https://twitter.com/intent/tweet?text=${encodedCaption}`;
         break;
-      case 'patreon':
-        destination = 'https://www.patreon.com/MyJournal/posts/';
-        break;
       default:
         return;
     }
@@ -2998,18 +2992,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     try {
       await captionCopy;
-      triggerToast(platform === 'patreon'
-        ? `Patreon opened. Caption copied; attach ${qrSharePayload.filename}, then choose Create → Quip.`
-        : `${platform} opened. Caption copied; attach ${qrSharePayload.filename} before posting.`);
+      triggerToast(`${platform} opened. Caption copied; attach ${qrSharePayload.filename} before posting.`);
     } catch (error) {
       logClientError(error, {
         errorType: 'Location QR sharing',
         source: '/qr-code-sharing',
         context: { task: 'location-qr-sharing', action: 'copy-caption', platform, location_id: String(place.id || ''), place_name: placeName }
       });
-      triggerToast(platform === 'patreon'
-        ? `Patreon opened. Attach ${qrSharePayload.filename} and copy the caption, then choose Create → Quip.`
-        : `${platform} opened. Attach ${qrSharePayload.filename} and copy the caption from this window.`);
+      triggerToast(`${platform} opened. Attach ${qrSharePayload.filename} and copy the caption from this window.`);
     }
   };
 
