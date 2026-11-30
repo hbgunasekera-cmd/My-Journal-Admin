@@ -7918,7 +7918,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 {processedPlaces
                   .filter((p) => p.status === "done")
                   .map((p) => {
-                    const description = getSocialDescription(p);
                     const mapsPhotoProgress = mapsPhotoDownloadProgress?.placeId === String(p.id)
                       ? mapsPhotoDownloadProgress
                       : null;
@@ -7970,14 +7969,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           </button>
                         </div>
 
-                        {/* Compact location title and description */}
-                        <div className="px-3 py-3 flex flex-col gap-1.5">
+                        {/* Compact location title */}
+                        <div className="px-3 py-2.5">
                           <h3 className="text-[11px] font-black text-slate-800 line-clamp-2 leading-tight">
                             {p.place_name}
                           </h3>
-                          <p className="text-[10px] text-slate-600 line-clamp-3 leading-relaxed">
-                            {description}
-                          </p>
                         </div>
 
                         {/* Action Footer: Social Share Buttons (2 Rows x 4 Columns) */}
