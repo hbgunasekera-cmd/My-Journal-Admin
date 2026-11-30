@@ -7928,9 +7928,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 {processedPlaces
                   .filter((p) => p.status === "done")
                   .map((p) => {
-                    // Data extraction from AI Article
-                    const hasArticle = Boolean(p.ai_article?.story || p.ai_article?.description);
-                    const artisticTitle = `✨ ${p.place_name} — Island Vignettes: A Sri Lankan Journal`;
                     const description = getSocialDescription(p);
                     const mapsPhotoProgress = mapsPhotoDownloadProgress?.placeId === String(p.id)
                       ? mapsPhotoDownloadProgress
@@ -7983,22 +7980,13 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           </button>
                         </div>
 
-                        {/* Body: Artistic Details */}
-                        <div className="p-4 flex-1 flex flex-col gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[8px] font-black uppercase text-indigo-500 tracking-widest px-2 py-0.5 bg-indigo-50 rounded-md">
-                              {p.category}
-                            </span>
-                            {hasArticle && (
-                              <Icon name="sparkles" className="w-2.5 h-2.5 text-amber-400" />
-                            )}
-                          </div>
-
-                          <h3 className="text-[11px] font-black uppercase text-slate-800 leading-tight">
-                            {artisticTitle}
+                        {/* Compact location title and description */}
+                        <div className="px-3 py-3 flex flex-col gap-1.5">
+                          <h3 className="text-[11px] font-black text-slate-800 line-clamp-2 leading-tight">
+                            {p.place_name}
                           </h3>
-                          <p className="text-[10px] font-bold text-slate-400 line-clamp-3 leading-relaxed italic">
-                            "{description}"
+                          <p className="text-[10px] text-slate-600 line-clamp-3 leading-relaxed">
+                            {description}
                           </p>
                         </div>
 
