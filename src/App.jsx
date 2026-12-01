@@ -1241,6 +1241,7 @@ const GREEN_VISIT_HISTORY_ENTRIES = new Set([
   'videohub',
   'suggestspot',
   'planfunction',
+  'routeplanner',
   'bucketlist',
   'patreon'
 ]);
