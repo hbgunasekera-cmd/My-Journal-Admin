@@ -1206,6 +1206,10 @@ const loadGoogleMapsApi = (apiKey) => {
 const formatPageName = (path) => {
   if (!path || path === '/') return 'Main Page';
 
+  if (String(path).toLowerCase().replace(/[^a-z0-9]+/g, '') === 'planfunction') {
+    return 'Route Planner';
+  }
+
   const cleanSlug = (slug) =>
     slug
       .split('-')
