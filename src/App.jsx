@@ -1233,6 +1233,20 @@ const formatPageName = (path) => {
   return path;
 };
 
+const GREEN_VISIT_HISTORY_ENTRIES = new Set([
+  'videohub',
+  'suggestspot',
+  'planfunction',
+  'bucketlist',
+  'patreon'
+]);
+const PURPLE_VISIT_HISTORY_ENTRIES = new Set([
+  'about',
+  'privacyandpolicy',
+  'privacypolicy',
+  'termsandconditions',
+  'termsconditions'
+]);
 
 const MetricColumn = ({ title, data, highlightValue }) => {
   const listRef = useRef(null);
@@ -1264,6 +1278,11 @@ const MetricColumn = ({ title, data, highlightValue }) => {
           .filter(([, count]) => count > 0)
           .map(([name, count]) => {
             const isLatest = highlightValue && name === highlightValue;
+            const visitHistoryKey = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+            const isGreenVisitHistoryEntry = title === 'Visit History'
+              && GREEN_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
+            const isPurpleVisitHistoryEntry = title === 'Visit History'
+              && PURPLE_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
 
             return (
               <div
@@ -1271,11 +1290,11 @@ const MetricColumn = ({ title, data, highlightValue }) => {
                 ref={isLatest ? highlightedRowRef : null}
                 className="flex justify-between text-[10px] font-bold group"
               >
-                <span className={`truncate pr-2 transition-colors ${isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'
+                <span className={`truncate pr-2 transition-colors ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'
                   }`}>
                   {formatPageName(name)}
                 </span>
-                <span className={`font-black ${isLatest ? 'text-orange-500' : 'text-white'}`}>
+                <span className={`font-black ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-white'}`}>
                   {count}
                 </span>
               </div>
