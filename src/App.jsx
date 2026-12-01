@@ -287,19 +287,28 @@ const QR_SOCIAL_PLATFORMS = [
 
 const TRAFFIC_BOT_RULES = [
   { source: 'Apple Bot', patterns: ['applebot'] },
-  { source: 'Google Bot', patterns: ['googlebot', 'googleother', 'google-safety', 'google-read-aloud', 'adsbot', 'adsense'] },
+  { source: 'Google Bot', patterns: ['googlebot', 'googleother', 'google-safety', 'google-read-aloud', 'google-inspectiontool', 'google-extended', 'adsbot', 'adsense', 'apis-google', 'storebot-google'] },
   { source: 'Meta Scraper', patterns: ['facebookexternalhit', 'facebookbot', 'facebot', 'meta-externalagent', 'meta-externalfetcher', 'meta-webindexer', 'meta-externalads'] },
   { source: 'Twitter Bot', patterns: ['twitterbot'] },
   { source: 'Bing Bot', patterns: ['bingbot', 'msnbot'] },
-  { source: 'AI Crawler', patterns: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'claudebot', 'claude-user', 'anthropic-ai', 'perplexitybot', 'perplexity-user', 'bytespider', 'cohere-ai'] },
-  { source: 'SEO & Audit Tool', patterns: ['ahrefsbot', 'semrushbot', 'screaming frog', 'gtmetrix', 'lighthouse', 'pagespeed', 'siteaudit', 'sitechecker', 'google-inspectiontool'] },
-  { source: 'Automated Browser', patterns: ['headlesschrome', 'headlessfirefox', 'phantomjs', 'selenium', 'webdriver', 'puppeteer', 'playwright'] },
-  { source: 'Automated Client', patterns: ['python-requests', 'python-urllib', 'go-http-client', 'scrapy', 'curl/', 'wget/'] },
+  { source: 'AI Crawler', patterns: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'claudebot', 'claude-user', 'anthropic-ai', 'perplexitybot', 'perplexity-user', 'bytespider', 'cohere-ai', 'ccbot', 'amazonbot', 'diffbot', 'petalbot', 'youbot'] },
+  { source: 'SEO & Audit Tool', patterns: ['ahrefsbot', 'semrushbot', 'screaming frog', 'gtmetrix', 'lighthouse', 'pagespeed', 'siteaudit', 'sitechecker', 'dataforseobot', 'dotbot', 'majestic', 'rogerbot', 'sistrix'] },
+  { source: 'Monitoring Service', patterns: ['uptimerobot', 'pingdom', 'statuscake', 'better uptime', 'betteruptime', 'datadog', 'newrelicpinger', 'site24x7', 'checkly', 'healthchecks', 'elb-healthchecker', 'kube-probe'] },
+  { source: 'Link Preview Bot', patterns: ['whatsapp', 'telegrambot', 'slackbot', 'discordbot', 'linkedinbot'] },
+  { source: 'Security Scanner', patterns: ['zgrab', 'masscan', 'nikto', 'nmap', 'sqlmap', 'wpscan', 'nuclei', 'acunetix', 'nessus', 'openvas', 'qualys', 'burpsuite', 'gobuster', 'feroxbuster'] },
+  { source: 'Automated Browser', patterns: ['headlesschrome', 'headlessfirefox', 'phantomjs', 'selenium', 'webdriver', 'puppeteer', 'playwright', 'nightmare'] },
+  { source: 'Automated Client', patterns: ['python-requests', 'python-urllib', 'go-http-client', 'scrapy', 'curl/', 'wget/', 'node-fetch', 'axios/', 'undici', 'httpx/', 'aiohttp', 'okhttp', 'apache-httpclient', 'libwww-perl', 'mechanize', 'java/'] },
   { source: 'Pinterest Bot', patterns: ['pinterestbot'] },
-  { source: 'Other Search Engine', patterns: ['baiduspider', 'yandexbot', 'duckduckbot', 'slurp', 'sogou'] },
-  { source: 'Generic Bot', patterns: ['bot', 'spider', 'crawl', 'ia_archiver'] }
+  { source: 'Other Search Engine', patterns: ['baiduspider', 'yandexbot', 'duckduckbot', 'slurp', 'sogou', 'seznambot', 'naverbot', 'daumoa'] },
+  { source: 'Generic Bot', patterns: ['bot', 'spider', 'crawl', 'fetcher', 'scraper', 'scanner', 'ia_archiver'] }
 ];
-const TRAFFIC_BROWSER_UA_PATTERN = /(mozilla\/5\.0|applewebkit\/|chrome\/|crios\/|safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera|samsungbrowser\/|ucbrowser\/|miuibrowser\/)/i;
+// Require a specific browser or recognizable in-app browser token. Mozilla/5.0
+// and AppleWebKit alone are too generic to treat as evidence of a human visit.
+const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
+
+const isTrafficFlagSet = (value) => value === true
+  || value === 1
+  || ['true', '1', 't', 'yes', 'y'].includes(String(value ?? '').trim().toLowerCase());
 
 const parseUATrafficSource = (v = {}) => {
   const rawUA = v.user_agent || '';
@@ -312,16 +321,19 @@ const parseUATrafficSource = (v = {}) => {
   const detectedBotSource = TRAFFIC_BOT_RULES.find((rule) =>
     rule.patterns.some((pattern) => lowerUA.includes(pattern))
   )?.source || null;
-  const webdriverSignal = v.is_webdriver === true
-    || v.is_webdriver === 1
-    || String(v.is_webdriver || '').toLowerCase() === 'true';
+  const webdriverSignal = isTrafficFlagSet(v.is_webdriver);
+  const declaredAutomation = isTrafficFlagSet(v.is_bot)
+    || isTrafficFlagSet(v.is_automated)
+    || isTrafficFlagSet(v.is_crawler)
+    || /\b(bot|crawler|spider|automated|headless|monitoring|scanner)\b/i.test(String(v.traffic_type || v.visitor_type || ''));
   const isBot = Boolean(detectedBotSource)
-    || webdriverSignal;
+    || webdriverSignal
+    || declaredAutomation;
   const isHuman = !isBot && TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
 
   let source;
   if (isBot) {
-    source = detectedBotSource || 'Automated Browser';
+    source = detectedBotSource || (webdriverSignal ? 'Automated Browser' : 'Automated Traffic');
   } else if (!isHuman) {
     source = 'Unclassified';
   } else if (
@@ -9398,7 +9410,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <div>
                       <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-green-700">Website Traffic</p>
                       <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Visits over time</h2>
-                      <p className="mt-1 text-xs font-medium text-slate-500">Counts are logged page openings, not unique visitors. Browser signatures count as likely human, known automation signals as non-human, and unclear records are shown separately. The client logger may exclude recognized crawlers before logging.</p>
+                      <p className="mt-1 text-xs font-medium text-slate-500">Counts are logged page openings, not unique visitors or sessions. Only recognized browser signatures without automation signals count as likely human; known automation is excluded and unclear records stay separate. These are best-effort user-agent classifications, so they may differ from Google Analytics users and Clarity sessions.</p>
                     </div>
                     <div className="flex flex-wrap items-end gap-2">
                       <label className="grid gap-1 text-[9px] font-black uppercase tracking-wider text-slate-500">
