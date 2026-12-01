@@ -1209,6 +1209,9 @@ const formatPageName = (path) => {
   if (String(path).toLowerCase().replace(/[^a-z0-9]+/g, '') === 'planfunction') {
     return 'Route Planner';
   }
+  if (String(path).toLowerCase().replace(/[^a-z0-9]+/g, '') === 'privacyandpolicy') {
+    return 'Privacy Policy';
+  }
 
   const cleanSlug = (slug) =>
     slug
