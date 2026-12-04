@@ -31,7 +31,7 @@ const toAscii = (value) => String(value ?? '')
 const escapePdfText = (value) => toAscii(value).replace(/[\\()]/g, '\\$&');
 const rgb = (hex) => {
   const value = hex.replace('#', '');
-  return [0, 2, 4].map((index) => (parseInt(value.slice(index, index + 2), 16) / 255).toFixed(3)).join(' ');
+  return [0, 2, 4].map((index) => (parseInt(value.slice(index, index + 2), 16) / 255).toFixed(3));
 };
 const number = (value) => Number(value || 0).toLocaleString('en-US');
 const relatedRecord = (record, relation) => Array.isArray(record?.[relation]) ? record[relation][0] : record?.[relation];
@@ -490,8 +490,9 @@ export const createDashboardReportPdf = ({
 
   pages.push(operations.join('\n'));
   pages.forEach((page, index) => {
-    const footer = rgb(COLORS.muted) + ' rg BT /F1 7 Tf 1 0 0 1 ' + MARGIN + ' 19 Tm (My Journal View - ' + escapePdfText(reportLabel || 'Dashboard report') + ') Tj ET\n'
-      + rgb(COLORS.muted) + ' rg BT /F1 7 Tf 1 0 0 1 ' + (PAGE_WIDTH - MARGIN - 58) + ' 19 Tm (Page ' + (index + 1) + ' of ' + pages.length + ') Tj ET';
+    const footerColor = rgb(COLORS.muted).join(' ');
+    const footer = footerColor + ' rg BT /F1 7 Tf 1 0 0 1 ' + MARGIN + ' 19 Tm (My Journal View - ' + escapePdfText(reportLabel || 'Dashboard report') + ') Tj ET\n'
+      + footerColor + ' rg BT /F1 7 Tf 1 0 0 1 ' + (PAGE_WIDTH - MARGIN - 58) + ' 19 Tm (Page ' + (index + 1) + ' of ' + pages.length + ') Tj ET';
     pages[index] = page + '\n' + footer;
   });
 
