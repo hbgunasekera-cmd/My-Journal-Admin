@@ -306,6 +306,20 @@ const TRAFFIC_BOT_RULES = [
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
 const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
 
+const TRAFFIC_CONTENT_CATEGORY_SERIES = [
+  { key: 'article', label: 'Article', color: '#eab308' },
+  { key: 'gallery', label: 'Gallery', color: '#f97316' },
+  { key: 'video', label: 'Video', color: '#ef4444' }
+];
+
+const getTrafficContentCategory = (pagePath = '') => {
+  const path = `/${String(pagePath).trim().toLowerCase().split(/[?#]/)[0].replace(/^\/+/, '')}`;
+  if (/^\/gallery(?:\/|$)/.test(path)) return 'gallery';
+  if (/^\/(?:place|article|articles)(?:\/|$)/.test(path)) return 'article';
+  if (/^\/videos?(?:\/|$)/.test(path)) return 'video';
+  return null;
+};
+
 const isTrafficFlagSet = (value) => value === true
   || value === 1
   || ['true', '1', 't', 'yes', 'y'].includes(String(value ?? '').trim().toLowerCase());
@@ -1509,6 +1523,88 @@ const TrafficComparisonChart = React.memo(({ title, subtitle, data }) => {
         </svg>
         {humanTotal + nonHumanTotal + unknownTotal === 0 && (
           <p className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 text-center text-xs font-bold text-slate-400">No visits recorded for this period</p>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const TrafficContentCategoryChart = React.memo(({ title, subtitle, data }) => {
+  const width = 900;
+  const height = 300;
+  const padding = { top: 20, right: 16, bottom: 38, left: 48 };
+  const plotWidth = width - padding.left - padding.right;
+  const plotHeight = height - padding.top - padding.bottom;
+  const maxValue = Math.max(1, ...data.map((item) => TRAFFIC_CONTENT_CATEGORY_SERIES.reduce((sum, series) => sum + item[series.key], 0)));
+  const tickStep = Math.max(1, Math.ceil(maxValue / 4));
+  const axisMax = tickStep * 4;
+  const slotWidth = plotWidth / Math.max(data.length, 1);
+  const barWidth = Math.max(2, Math.min(14, slotWidth * 0.2));
+  const yFor = (value) => padding.top + plotHeight - (value / axisMax) * plotHeight;
+  const categoryTotals = TRAFFIC_CONTENT_CATEGORY_SERIES.reduce((totals, series) => {
+    totals[series.key] = data.reduce((sum, item) => sum + item[series.key], 0);
+    return totals;
+  }, {});
+  const total = Object.values(categoryTotals).reduce((sum, count) => sum + count, 0);
+  const labelInterval = data.length > 24 ? 5 : data.length > 14 ? 3 : data.length > 8 ? 2 : 1;
+
+  return (
+    <div className="min-w-0 rounded-3xl border border-slate-200 bg-slate-50 p-4 sm:p-5">
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-base font-black tracking-tight text-slate-900">{title}</h3>
+          <p className="mt-1 text-[11px] font-medium text-slate-500">{subtitle}</p>
+        </div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-bold text-slate-600">
+          {TRAFFIC_CONTENT_CATEGORY_SERIES.map((series) => (
+            <span key={series.key} className="inline-flex items-center gap-1.5">
+              <i className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: series.color }} />
+              {series.label} {categoryTotals[series.key].toLocaleString()}
+            </span>
+          ))}
+          <span className="inline-flex items-center gap-1.5"><i className="h-0.5 w-3 rounded-full bg-slate-500" />Total {total.toLocaleString()}</span>
+        </div>
+      </div>
+
+      <div className="relative">
+        <svg className="h-56 w-full overflow-visible sm:h-64" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title}: likely human page visits by article, gallery, and video`}>
+          {[0, 1, 2, 3, 4].map((tick) => {
+            const value = tickStep * tick;
+            const y = yFor(value);
+            return (
+              <g key={tick}>
+                <line x1={padding.left} x2={width - padding.right} y1={y} y2={y} stroke="#e2e8f0" strokeDasharray={tick === 0 ? undefined : '4 5'} />
+                <text x={padding.left - 9} y={y + 3} textAnchor="end" fill="#64748b" fontSize="10">{value.toLocaleString()}</text>
+              </g>
+            );
+          })}
+
+          {data.map((item, index) => {
+            const center = padding.left + (index + 0.5) * slotWidth;
+            const groupWidth = barWidth * TRAFFIC_CONTENT_CATEGORY_SERIES.length + 4 * (TRAFFIC_CONTENT_CATEGORY_SERIES.length - 1);
+            const firstX = center - groupWidth / 2;
+            const showLabel = index % labelInterval === 0 || index === data.length - 1;
+            return (
+              <g key={`${item.key || item.label}-${index}`}>
+                {TRAFFIC_CONTENT_CATEGORY_SERIES.map((series, seriesIndex) => {
+                  const value = item[series.key];
+                  const y = yFor(value);
+                  const x = firstX + seriesIndex * (barWidth + 4);
+                  return (
+                    <rect key={series.key} x={x} y={y} width={barWidth} height={Math.max(0, padding.top + plotHeight - y)} rx="3" fill={series.color}>
+                      <title>{`${item.tooltipLabel || item.label} · ${series.label}: ${value} · Total: ${TRAFFIC_CONTENT_CATEGORY_SERIES.reduce((sum, category) => sum + item[category.key], 0)}`}</title>
+                    </rect>
+                  );
+                })}
+                {showLabel && (
+                  <text x={center} y={height - 13} textAnchor="middle" fill="#64748b" fontSize="10">{item.label}</text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+        {total === 0 && (
+          <p className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 text-center text-xs font-bold text-slate-400">No categorized human visits recorded for this period</p>
         )}
       </div>
     </div>
@@ -6455,6 +6551,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
     const dailyTrafficByDate = new Map();
     const monthlyTrafficByMonth = new Map();
+    const dailyCategoryTrafficByDate = new Map();
+    const monthlyCategoryTrafficByMonth = new Map();
     const trafficYears = new Set([new Date().getFullYear()]);
     let latestTrafficDate = null;
     parsedData.forEach((visit) => {
@@ -6476,6 +6574,18 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       monthly[series] += 1;
       dailyTrafficByDate.set(dateKey, daily);
       monthlyTrafficByMonth.set(monthKey, monthly);
+
+      // Content-category charts use recognized human visits, matching the
+      // Dashboard's human traffic view and avoiding crawler inflation.
+      const category = visit.isHuman ? getTrafficContentCategory(visit.page_path) : null;
+      if (category) {
+        const dailyCategories = dailyCategoryTrafficByDate.get(dateKey) || { article: 0, gallery: 0, video: 0 };
+        const monthlyCategories = monthlyCategoryTrafficByMonth.get(monthKey) || { article: 0, gallery: 0, video: 0 };
+        dailyCategories[category] += 1;
+        monthlyCategories[category] += 1;
+        dailyCategoryTrafficByDate.set(dateKey, dailyCategories);
+        monthlyCategoryTrafficByMonth.set(monthKey, monthlyCategories);
+      }
     });
     const defaultTrafficDate = latestTrafficDate === null ? new Date() : new Date(latestTrafficDate);
 
@@ -6608,6 +6718,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       defaultTrafficMonth: defaultTrafficDate.getMonth() + 1,
       dailyTrafficByDate: Object.fromEntries(dailyTrafficByDate),
       monthlyTrafficByMonth: Object.fromEntries(monthlyTrafficByMonth),
+      dailyCategoryTrafficByDate: Object.fromEntries(dailyCategoryTrafficByDate),
+      monthlyCategoryTrafficByMonth: Object.fromEntries(monthlyCategoryTrafficByMonth),
       visitMapCountries,
       visitMapCities,
       totalSubscribers: safeSubscribers.length,
@@ -6662,6 +6774,29 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     const monthDate = new Date(selectedTrafficYear, index, 1);
     const key = `${selectedTrafficYear}-${String(index + 1).padStart(2, '0')}`;
     const traffic = dashboardStats.monthlyTrafficByMonth[key] || { human: 0, nonHuman: 0, unknown: 0 };
+    return {
+      key,
+      label: monthDate.toLocaleDateString(undefined, { month: 'short' }),
+      tooltipLabel: monthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
+      ...traffic
+    };
+  });
+  const dailyCategoryTrafficChartData = Array.from({ length: selectedTrafficDays }, (_, index) => {
+    const day = index + 1;
+    const key = `${selectedTrafficMonthKey}-${String(day).padStart(2, '0')}`;
+    const traffic = dashboardStats.dailyCategoryTrafficByDate[key] || { article: 0, gallery: 0, video: 0 };
+    return {
+      key,
+      label: String(day),
+      tooltipLabel: new Date(selectedTrafficYear, selectedTrafficMonth - 1, day)
+        .toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }),
+      ...traffic
+    };
+  });
+  const monthlyCategoryTrafficChartData = Array.from({ length: 12 }, (_, index) => {
+    const monthDate = new Date(selectedTrafficYear, index, 1);
+    const key = `${selectedTrafficYear}-${String(index + 1).padStart(2, '0')}`;
+    const traffic = dashboardStats.monthlyCategoryTrafficByMonth[key] || { article: 0, gallery: 0, video: 0 };
     return {
       key,
       label: monthDate.toLocaleDateString(undefined, { month: 'short' }),
@@ -9477,6 +9612,27 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       title={`Visits by month · ${selectedTrafficYear}`}
                       subtitle="Monthly classified totals for the selected year, including months with no recorded visits."
                       data={monthlyTrafficChartData}
+                    />
+                  </div>
+                </section>
+
+                {/* 4. VISITS BY CONTENT CATEGORY */}
+                <section className="lg:col-span-2 overflow-hidden rounded-[2.5rem] border border-amber-100 bg-white p-5 shadow-xl sm:p-7">
+                  <div className="mb-5">
+                    <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Content Categories</p>
+                    <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Visits by category</h2>
+                    <p className="mt-1 text-xs font-medium text-slate-500">Likely human visits to article, gallery, and video pages. Automated and unclassified visits, plus other page paths, are excluded.</p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                    <TrafficContentCategoryChart
+                      title={`Category visits by date · ${selectedTrafficMonthLabel}`}
+                      subtitle="Daily counts for the selected month. Hover over a bar for exact counts."
+                      data={dailyCategoryTrafficChartData}
+                    />
+                    <TrafficContentCategoryChart
+                      title={`Category visits by month · ${selectedTrafficYear}`}
+                      subtitle="Monthly counts for the selected year, including months with no recorded visits."
+                      data={monthlyCategoryTrafficChartData}
                     />
                   </div>
                 </section>
