@@ -1,21 +1,24 @@
 const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
 const MARGIN = 42;
+const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
 
 const COLORS = {
-  navy: '#172554',
-  ink: '#1e293b',
+  navy: '#17324d',
+  ink: '#243447',
   muted: '#64748b',
-  grid: '#e2e8f0',
-  blue: '#60a5fa',
-  purple: '#c084fc',
-  gray: '#94a3b8',
-  gold: '#eab308',
-  orange: '#f97316',
-  red: '#ef4444',
-  green: '#22c55e',
-  cyan: '#06b6d4',
-  rose: '#f43f5e'
+  grid: '#dbe4ee',
+  paper: '#f5f8fc',
+  blue: '#4387d8',
+  teal: '#26a69a',
+  amber: '#e3a52f',
+  orange: '#ed7d3a',
+  red: '#d95d5d',
+  purple: '#8b72c7',
+  cyan: '#36a8bd',
+  green: '#48a878',
+  rose: '#d96d82',
+  gray: '#8998a9'
 };
 
 const toAscii = (value) => String(value ?? '')
@@ -30,121 +33,105 @@ const rgb = (hex) => {
   const value = hex.replace('#', '');
   return [0, 2, 4].map((index) => (parseInt(value.slice(index, index + 2), 16) / 255).toFixed(3)).join(' ');
 };
+const number = (value) => Number(value || 0).toLocaleString('en-US');
+const relatedRecord = (record, relation) => Array.isArray(record?.[relation]) ? record[relation][0] : record?.[relation];
 
 const makeCounts = (records, getter) => {
   const counts = new Map();
   records.forEach((record) => {
-    const value = toAscii(getter(record) || 'Unknown') || 'Unknown';
-    counts.set(value, (counts.get(value) || 0) + 1);
+    const label = toAscii(getter(record) || 'Unknown') || 'Unknown';
+    counts.set(label, (counts.get(label) || 0) + 1);
   });
   return [...counts.entries()].map(([label, count]) => ({ label, count }))
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 };
 
-const relatedRecord = (record, relation) => Array.isArray(record?.[relation])
-  ? record[relation][0]
-  : record?.[relation];
-
-const aggregateInteractions = (records, nameGetter, detailGetter = () => '') => {
+const aggregateInteractions = (records, nameGetter) => {
   const groups = new Map();
   records.forEach((record) => {
     const label = toAscii(nameGetter(record) || 'Unknown') || 'Unknown';
-    const detail = toAscii(detailGetter(record) || '');
-    const key = `${label}\u0000${detail}`;
-    const current = groups.get(key) || { label, detail, count: 0 };
-    current.count += 1;
-    groups.set(key, current);
+    groups.set(label, (groups.get(label) || 0) + 1);
   });
-  return [...groups.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  return [...groups.entries()].map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 };
 
-const formatDate = (date) => date instanceof Date && Number.isFinite(date.getTime())
-  ? date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-  : '';
-
 const buildTrend = (visits, periodType, rangeStart) => {
-  const valid = visits.map((visit) => ({
-    visit,
-    date: new Date(visit.created_at)
-  })).filter(({ date }) => Number.isFinite(date.getTime()));
+  const valid = visits.map((visit) => ({ visit, date: new Date(visit.created_at) }))
+    .filter(({ date }) => Number.isFinite(date.getTime()));
   if (!valid.length) return [];
 
   const groups = new Map();
   const add = (key, label, visit) => {
-    const value = groups.get(key) || { key, label, total: 0, human: 0, automated: 0, unclassified: 0, article: 0, gallery: 0, video: 0 };
-    value.total += 1;
+    const row = groups.get(key) || { key, label, total: 0, human: 0, automated: 0, unclassified: 0, article: 0, gallery: 0, video: 0 };
+    row.total += 1;
     if (visit.isHuman) {
-      value.human += 1;
-      if (['article', 'gallery', 'video'].includes(visit.category)) value[visit.category] += 1;
-    }
-    else if (visit.isBot) value.automated += 1;
-    else value.unclassified += 1;
-    groups.set(key, value);
+      row.human += 1;
+      if (['article', 'gallery', 'video'].includes(visit.category)) row[visit.category] += 1;
+    } else if (visit.isBot) row.automated += 1;
+    else row.unclassified += 1;
+    groups.set(key, row);
   };
 
-  const { firstYear, lastYear } = valid.reduce((years, { date }) => ({
-    firstYear: Math.min(years.firstYear, date.getFullYear()),
-    lastYear: Math.max(years.lastYear, date.getFullYear())
-  }), { firstYear: Infinity, lastYear: -Infinity });
-
+  const years = valid.map(({ date }) => date.getFullYear());
+  const firstYear = Math.min(...years);
+  const lastYear = Math.max(...years);
   valid.forEach(({ visit, date }) => {
     if (periodType === 'daily') {
       const hour = date.getHours();
-      add(String(hour).padStart(2, '0'), `${String(hour).padStart(2, '0')}:00`, visit);
+      const key = String(hour).padStart(2, '0');
+      add(key, key + ':00', visit);
     } else if (periodType === 'monthly') {
-      const day = date.getDate();
-      add(String(day).padStart(2, '0'), String(day), visit);
+      const key = String(date.getDate()).padStart(2, '0');
+      add(key, String(date.getDate()), visit);
     } else if (periodType === 'yearly') {
-      const month = date.getMonth();
-      add(String(month).padStart(2, '0'), date.toLocaleDateString(undefined, { month: 'short' }), visit);
+      const key = String(date.getMonth()).padStart(2, '0');
+      add(key, date.toLocaleDateString('en-US', { month: 'short' }), visit);
+    } else if (lastYear - firstYear >= 3) {
+      add(String(date.getFullYear()), String(date.getFullYear()), visit);
     } else {
-      const year = date.getFullYear();
-      if (lastYear - firstYear >= 3) {
-        add(String(year), String(year), visit);
-      } else {
-        const month = date.getMonth() + 1;
-        const key = `${year}-${String(month).padStart(2, '0')}`;
-        add(key, date.toLocaleDateString(undefined, { month: 'short', year: '2-digit' }), visit);
-      }
+      const key = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0');
+      add(key, date.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }), visit);
     }
   });
 
-  const ensureBucket = (key, label) => {
+  const ensure = (key, label) => {
     if (!groups.has(key)) groups.set(key, { key, label, total: 0, human: 0, automated: 0, unclassified: 0, article: 0, gallery: 0, video: 0 });
   };
   if (periodType === 'daily' && rangeStart) {
     for (let hour = 0; hour < 24; hour += 1) {
       const key = String(hour).padStart(2, '0');
-      ensureBucket(key, `${key}:00`);
+      ensure(key, key + ':00');
     }
   } else if (periodType === 'monthly' && rangeStart) {
-    const monthDays = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + 1, 0).getDate();
-    for (let day = 1; day <= monthDays; day += 1) {
+    const days = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + 1, 0).getDate();
+    for (let day = 1; day <= days; day += 1) {
       const key = String(day).padStart(2, '0');
-      ensureBucket(key, String(day));
+      ensure(key, String(day));
     }
   } else if (periodType === 'yearly' && rangeStart) {
     for (let month = 0; month < 12; month += 1) {
       const key = String(month).padStart(2, '0');
-      ensureBucket(key, new Date(rangeStart.getFullYear(), month, 1).toLocaleDateString(undefined, { month: 'short' }));
+      ensure(key, new Date(rangeStart.getFullYear(), month, 1).toLocaleDateString('en-US', { month: 'short' }));
     }
-  } else if (periodType === 'overall' && valid.length) {
+  } else if (periodType === 'overall') {
     if (lastYear - firstYear >= 3) {
-      for (let year = firstYear; year <= lastYear; year += 1) ensureBucket(String(year), String(year));
+      for (let year = firstYear; year <= lastYear; year += 1) ensure(String(year), String(year));
     } else {
-      const { firstTimestamp, lastTimestamp } = valid.reduce((range, { date }) => ({
-        firstTimestamp: Math.min(range.firstTimestamp, date.getTime()),
-        lastTimestamp: Math.max(range.lastTimestamp, date.getTime())
-      }), { firstTimestamp: Infinity, lastTimestamp: -Infinity });
-      const firstDate = new Date(firstTimestamp);
-      const lastDate = new Date(lastTimestamp);
-      for (let date = new Date(firstDate.getFullYear(), firstDate.getMonth(), 1); date <= lastDate; date.setMonth(date.getMonth() + 1)) {
-        const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-        ensureBucket(key, date.toLocaleDateString(undefined, { month: 'short', year: '2-digit' }));
+      const timestamps = valid.map(({ date }) => date.getTime());
+      const first = new Date(Math.min(...timestamps));
+      const last = new Date(Math.max(...timestamps));
+      const cursor = new Date(first.getFullYear(), first.getMonth(), 1);
+      const cap = 48;
+      let steps = 0;
+      while (cursor <= last && steps < cap) {
+        const key = cursor.getFullYear() + '-' + String(cursor.getMonth() + 1).padStart(2, '0');
+        ensure(key, cursor.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }));
+        cursor.setMonth(cursor.getMonth() + 1);
+        steps += 1;
       }
     }
   }
-
   return [...groups.values()].sort((a, b) => a.key.localeCompare(b.key));
 };
 
@@ -163,317 +150,379 @@ export const createDashboardReportPdf = ({
 }) => {
   const pages = [];
   let operations = [];
-  let cursorY = 0;
 
   const rect = (x, top, width, height, color) => {
     const [r, g, b] = rgb(color);
-    const bottom = PAGE_HEIGHT - top - height;
-    operations.push(`${r} ${g} ${b} rg ${x.toFixed(2)} ${bottom.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re f`);
+    operations.push(r + ' ' + g + ' ' + b + ' rg ' + x.toFixed(2) + ' ' + (PAGE_HEIGHT - top - height).toFixed(2) + ' ' + width.toFixed(2) + ' ' + height.toFixed(2) + ' re f');
   };
-
   const line = (x1, top1, x2, top2, color = COLORS.grid, width = 0.7) => {
     const [r, g, b] = rgb(color);
-    operations.push(`${r} ${g} ${b} RG ${width} w ${x1.toFixed(2)} ${(PAGE_HEIGHT - top1).toFixed(2)} m ${x2.toFixed(2)} ${(PAGE_HEIGHT - top2).toFixed(2)} l S`);
+    operations.push(r + ' ' + g + ' ' + b + ' RG ' + width + ' w ' + x1.toFixed(2) + ' ' + (PAGE_HEIGHT - top1).toFixed(2) + ' m ' + x2.toFixed(2) + ' ' + (PAGE_HEIGHT - top2).toFixed(2) + ' l S');
   };
-
-  const text = (x, top, value, size = 9, color = COLORS.ink) => {
+  const text = (x, top, value, size = 9, color = COLORS.ink, font = 'F1') => {
     const [r, g, b] = rgb(color);
-    const y = PAGE_HEIGHT - top - size;
-    operations.push(`BT /F1 ${size} Tf ${r} ${g} ${b} rg 1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm (${escapePdfText(value)}) Tj ET`);
+    operations.push('BT /' + font + ' ' + size + ' Tf ' + r + ' ' + g + ' ' + b + ' rg 1 0 0 1 ' + x.toFixed(2) + ' ' + (PAGE_HEIGHT - top - size).toFixed(2) + ' Tm (' + escapePdfText(value) + ') Tj ET');
   };
-
-  const wrap = (value, maxLength = 88) => {
+  const wrap = (value, maxWidth, size = 9) => {
     const words = toAscii(value).split(' ').filter(Boolean);
+    const maxChars = Math.max(12, Math.floor(maxWidth / (size * 0.51)));
     const lines = [];
     let current = '';
     words.forEach((word) => {
-      if (current && `${current} ${word}`.length > maxLength) {
+      if (current && (current + ' ' + word).length > maxChars) {
         lines.push(current);
         current = word;
-      } else {
-        current = current ? `${current} ${word}` : word;
-      }
+      } else current = current ? current + ' ' + word : word;
     });
     if (current) lines.push(current);
     return lines.length ? lines : [''];
   };
-
-  const startPage = () => {
+  const drawWrapped = (value, x, top, width, size = 9, color = COLORS.ink, leading = 13, maxLines = 5) => {
+    const lines = wrap(value, width, size).slice(0, maxLines);
+    lines.forEach((entry, index) => text(x, top + index * leading, entry, size, color));
+    return lines.length * leading;
+  };
+  const beginPage = (sectionTitle, sectionNote = '') => {
     if (operations.length) pages.push(operations.join('\n'));
     operations = [];
-    rect(0, 0, PAGE_WIDTH, 74, COLORS.navy);
-    text(MARGIN, 17, 'MY JOURNAL VIEW  /  DASHBOARD REPORT', 10, '#bfdbfe');
-    text(MARGIN, 36, reportLabel, 17, '#ffffff');
-    cursorY = 96;
-  };
-
-  const ensureSpace = (needed = 20) => {
-    if (cursorY + needed > PAGE_HEIGHT - 48) startPage();
-  };
-
-  const heading = (title, subtitle = '') => {
-    ensureSpace(subtitle ? 42 : 30);
-    text(MARGIN, cursorY, title, 13, COLORS.navy);
-    cursorY += 20;
-    if (subtitle) {
-      wrap(subtitle, 100).forEach((lineText) => {
-        text(MARGIN, cursorY, lineText, 8, COLORS.muted);
-        cursorY += 11;
-      });
-      cursorY += 3;
+    rect(0, 0, PAGE_WIDTH, 83, COLORS.navy);
+    text(MARGIN, 12, 'MY JOURNAL VIEW  /  DASHBOARD REPORT', 8, '#c8d8e8', 'F2');
+    text(MARGIN, 29, sectionTitle, 17, '#ffffff', 'F2');
+    const label = toAscii(reportLabel || 'Dashboard report');
+    text(MARGIN, 55, label.length > 82 ? label.slice(0, 79) + '...' : label, 8, '#dbe8f5');
+    if (sectionNote) {
+      const note = toAscii(sectionNote);
+      const noteText = note.length > 72 ? note.slice(0, 69) + '...' : note;
+      text(PAGE_WIDTH - MARGIN - Math.min(220, noteText.length * 4), 31, noteText, 7, '#b8cadd');
     }
+    line(MARGIN, PAGE_HEIGHT - 30, PAGE_WIDTH - MARGIN, PAGE_HEIGHT - 30, COLORS.grid, 0.6);
+    return 103;
   };
-
-  const paragraph = (value, color = COLORS.muted) => {
-    const lines = wrap(value, 105);
-    ensureSpace(lines.length * 12 + 4);
-    lines.forEach((lineText) => {
-      text(MARGIN, cursorY, lineText, 8.5, color);
-      cursorY += 12;
-    });
-    cursorY += 3;
+  const heading = (title, x, top, width = CONTENT_WIDTH) => {
+    text(x, top, title, 10, COLORS.navy, 'F2');
+    line(x, top + 17, x + width, top + 17, COLORS.grid, 0.65);
+    return top + 25;
   };
-
-  const addTable = (title, rows, { maxRows = Infinity, emptyText = 'No records for this period.' } = {}) => {
-    ensureSpace(48);
-    text(MARGIN, cursorY, title, 9.5, COLORS.ink);
-    cursorY += 16;
-    line(MARGIN, cursorY, PAGE_WIDTH - MARGIN, cursorY, COLORS.grid, 0.9);
-    cursorY += 5;
-    if (!rows.length) {
-      paragraph(emptyText);
-      cursorY += 2;
-      return;
+  const metricCard = (x, top, width, label, value, color) => {
+    rect(x, top, width, 55, COLORS.paper);
+    rect(x, top, 4, 55, color);
+    text(x + 11, top + 9, label, 7.5, COLORS.muted, 'F2');
+    text(x + 11, top + 25, number(value), 16, COLORS.navy, 'F2');
+  };
+  const addRankList = (title, rows, x, top, width, { limit = 7, color = COLORS.blue, note = '' } = {}) => {
+    let y = heading(title, x, top, width);
+    if (note) {
+      y += drawWrapped(note, x, y, width, 7.5, COLORS.muted, 10, 2) + 3;
     }
-    rows.slice(0, maxRows).forEach((row) => {
-      const label = typeof row === 'string' ? row : row.label;
-      const detail = typeof row === 'string' ? '' : row.detail;
-      const count = typeof row === 'string' ? '' : row.count;
-      const lines = wrap(label, 74);
-      const detailLines = detail ? wrap(detail, 74) : [];
-      const rowHeight = (lines.length + detailLines.length) * 10 + 7;
-      ensureSpace(rowHeight);
-      lines.forEach((lineText, index) => text(MARGIN, cursorY + index * 10, lineText, 8, COLORS.ink));
-      detailLines.forEach((lineText, index) => text(MARGIN + 8, cursorY + (lines.length + index) * 10, lineText, 7, COLORS.muted));
-      if (count !== '') text(PAGE_WIDTH - MARGIN - 36, cursorY, Number(count).toLocaleString(), 8.5, COLORS.ink);
-      cursorY += rowHeight;
-      line(MARGIN, cursorY - 3, PAGE_WIDTH - MARGIN, cursorY - 3, '#f1f5f9', 0.45);
-    });
-    if (rows.length > maxRows) paragraph(`Showing ${maxRows} of ${rows.length} entries.`);
-    cursorY += 6;
-  };
-
-  const addBars = (title, rows, color, { limit = 8 } = {}) => {
-    if (!rows.length) return;
     const shown = rows.slice(0, limit);
-    ensureSpace(35 + shown.length * 18);
-    text(MARGIN, cursorY, title, 9.5, COLORS.ink);
-    cursorY += 17;
-    const maxValue = Math.max(1, ...shown.map((row) => row.count));
-    const labelWidth = 172;
-    const barWidth = PAGE_WIDTH - MARGIN * 2 - labelWidth - 42;
-    shown.forEach((row) => {
-      const label = toAscii(row.label);
-      text(MARGIN, cursorY + 2, label.length > 27 ? `${label.slice(0, 26)}...` : label, 7.5, COLORS.muted);
-      rect(MARGIN + labelWidth, cursorY, barWidth * row.count / maxValue, 10, color);
-      text(MARGIN + labelWidth + barWidth + 7, cursorY + 1, row.count.toLocaleString(), 7.5, COLORS.ink);
-      cursorY += 18;
+    if (!shown.length) {
+      text(x, y + 3, 'No records in this period.', 8, COLORS.muted);
+      return y + 26;
+    }
+    const max = Math.max(1, ...shown.map((row) => row.count));
+    shown.forEach((row, index) => {
+      const label = toAscii(row.label || 'Unknown');
+      const maxLabel = Math.max(14, Math.floor((width - 47) / 4.1));
+      const shortLabel = label.length > maxLabel ? label.slice(0, maxLabel - 2) + '..' : label;
+      text(x, y + 1, String(index + 1) + '.', 7, COLORS.muted);
+      text(x + 15, y, shortLabel, 8, COLORS.ink);
+      text(x + width - 32, y, number(row.count), 8, COLORS.ink, 'F2');
+      const barX = x + 15;
+      const barWidth = width - 51;
+      rect(barX, y + 12, Math.max(2, barWidth * row.count / max), 4, Array.isArray(color) ? color[index % color.length] : color);
+      y += 23;
     });
-    cursorY += 5;
+    return y + 2;
   };
-
-  const addGroupedChart = (title, data, series) => {
-    ensureSpace(220);
-    text(MARGIN, cursorY, title, 9.5, COLORS.ink);
-    cursorY += 15;
-    series.forEach((item, index) => {
-      const legendX = MARGIN + index * 125;
-      rect(legendX, cursorY, 8, 8, item.color);
-      text(legendX + 12, cursorY - 1, item.label, 7, COLORS.muted);
+  const addGroupedChart = (title, data, series, x, top, width, chartHeight = 148) => {
+    let y = heading(title, x, top, width);
+    if (!data.length) {
+      text(x, y + 5, 'No visit records for this period.', 8, COLORS.muted);
+      return y + 28;
+    }
+    let legendX = x;
+    series.forEach((item) => {
+      rect(legendX, y + 1, 8, 8, item.color);
+      text(legendX + 12, y, item.label, 7.5, COLORS.muted);
+      legendX += Math.max(82, item.label.length * 5 + 28);
     });
-    cursorY += 16;
-    const chartTop = cursorY;
-    const chartHeight = 125;
-    const chartWidth = PAGE_WIDTH - MARGIN * 2;
-    const maxValue = Math.max(1, ...data.map((item) => series.reduce((sum, itemSeries) => sum + (item[itemSeries.key] || 0), 0)));
-    const step = Math.max(1, Math.ceil(maxValue / 4));
-    const axisMax = step * 4;
-    [0, 1, 2, 3, 4].forEach((tick) => {
-      const y = chartTop + chartHeight - (tick * step / axisMax) * chartHeight;
-      line(MARGIN + 25, y, MARGIN + chartWidth, y, tick === 0 ? '#94a3b8' : COLORS.grid, tick === 0 ? 0.8 : 0.45);
-      text(MARGIN, y - 4, String(tick * step), 6.5, COLORS.muted);
-    });
-    const plotLeft = MARGIN + 29;
-    const plotWidth = chartWidth - 30;
-    const slotWidth = plotWidth / Math.max(data.length, 1);
-    const barWidth = Math.max(1.5, Math.min(9, slotWidth * 0.19));
-    data.forEach((item, index) => {
+    y += 17;
+    const plotLeft = x + 34;
+    const plotTop = y;
+    const plotWidth = width - 39;
+    const maxValue = Math.max(1, ...data.map((row) => series.reduce((sum, entry) => sum + (row[entry.key] || 0), 0)));
+    const axisMax = Math.max(1, Math.ceil(maxValue / 4) * 4);
+    for (let tick = 0; tick <= 4; tick += 1) {
+      const yLine = plotTop + chartHeight - tick * chartHeight / 4;
+      line(plotLeft, yLine, plotLeft + plotWidth, yLine, tick === 0 ? '#9aaabd' : COLORS.grid, tick === 0 ? 0.8 : 0.45);
+      text(x, yLine - 4, number(axisMax * tick / 4), 7, COLORS.muted);
+    }
+    const slotWidth = plotWidth / data.length;
+    const barWidth = Math.max(1.5, Math.min(8, slotWidth * 0.18));
+    const labelInterval = data.length > 24 ? 5 : data.length > 12 ? 3 : data.length > 8 ? 2 : 1;
+    data.forEach((row, index) => {
       const center = plotLeft + (index + 0.5) * slotWidth;
-      const groupWidth = series.length * barWidth + (series.length - 1) * 2;
+      const groupWidth = series.length * barWidth + (series.length - 1) * 1.5;
       const startX = center - groupWidth / 2;
-      series.forEach((itemSeries, seriesIndex) => {
-        const value = item[itemSeries.key] || 0;
+      series.forEach((entry, seriesIndex) => {
+        const value = row[entry.key] || 0;
         const height = value / axisMax * chartHeight;
-        rect(startX + seriesIndex * (barWidth + 2), chartTop + chartHeight - height, barWidth, height, itemSeries.color);
+        if (height > 0) rect(startX + seriesIndex * (barWidth + 1.5), plotTop + chartHeight - height, barWidth, Math.max(1, height), entry.color);
       });
-      const interval = data.length > 24 ? 5 : data.length > 12 ? 3 : data.length > 8 ? 2 : 1;
-      if (index % interval === 0 || index === data.length - 1) {
-        const label = toAscii(item.label).slice(0, 8);
-        text(center - Math.min(16, label.length * 2), chartTop + chartHeight + 5, label, 6.5, COLORS.muted);
+      if (index % labelInterval === 0 || index === data.length - 1) {
+        const label = toAscii(row.label).slice(0, 8);
+        text(center - Math.min(16, label.length * 2), plotTop + chartHeight + 5, label, 7, COLORS.muted);
       }
     });
-    cursorY = chartTop + chartHeight + 23;
+    return plotTop + chartHeight + 22;
+  };
+  const addIntervalTable = (title, rows, fields, x, top, width) => {
+    const y0 = heading(title, x, top, width);
+    const half = (width - 14) / 2;
+    const groups = [rows.slice(0, Math.ceil(rows.length / 2)), rows.slice(Math.ceil(rows.length / 2))];
+    groups.forEach((group, groupIndex) => {
+      const gx = x + groupIndex * (half + 14);
+      let y = y0;
+      const nameWidth = Math.min(60, half * 0.28);
+      text(gx, y, 'Period', 7, COLORS.muted, 'F2');
+      fields.forEach((field, index) => {
+        const colX = gx + nameWidth + index * ((half - nameWidth) / fields.length);
+        text(colX, y, field.label, 6.1, field.color, 'F2');
+      });
+      y += 14;
+      group.forEach((row) => {
+        text(gx, y, toAscii(row.label).slice(0, 14), 7.5, COLORS.ink);
+        fields.forEach((field, index) => {
+          const colX = gx + nameWidth + index * ((half - nameWidth) / fields.length);
+          text(colX, y, number(row[field.key] || 0), 7.2, COLORS.ink);
+        });
+        line(gx, y + 11, gx + half, y + 11, '#edf1f6', 0.35);
+        y += 15;
+      });
+    });
+    return y0 + Math.max(groups[0].length, groups[1].length) * 14 + 19;
   };
 
   const totalVisits = visits.length;
   const humanVisits = visits.filter((visit) => visit.isHuman);
   const automatedVisits = visits.filter((visit) => visit.isBot);
-  const unclassifiedVisits = totalVisits - humanVisits.length - automatedVisits.length;
-  const categories = [
+  const unclassifiedVisits = Math.max(0, totalVisits - humanVisits.length - automatedVisits.length);
+  const trend = buildTrend(visits, periodType, rangeStart);
+  const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
+  const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => String(visit.city) + ', ' + String(visit.country || 'Unknown'));
+  const sourceCounts = makeCounts(visits, (visit) => visit.source || 'Unclassified');
+  const deviceCounts = makeCounts(visits, (visit) => visit.device || 'Unknown');
+  const osCounts = makeCounts(visits, (visit) => visit.os || 'Unknown');
+  const pageCounts = makeCounts(humanVisits, (visit) => visit.normalizedPagePath || visit.page_path || 'Unknown');
+  const categoryCounts = [
     { label: 'Article', count: humanVisits.filter((visit) => visit.category === 'article').length },
     { label: 'Gallery', count: humanVisits.filter((visit) => visit.category === 'gallery').length },
     { label: 'Video', count: humanVisits.filter((visit) => visit.category === 'video').length }
   ];
-  const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
-  const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => `${visit.city}, ${visit.country || 'Unknown'}`);
-  const sourceCounts = makeCounts(visits, (visit) => visit.source || 'Unclassified');
-  const deviceCounts = makeCounts(visits, (visit) => visit.device || 'Unknown');
-  const osCounts = makeCounts(visits, (visit) => visit.os || 'Unknown');
-  const pageCounts = makeCounts(visits, (visit) => visit.normalizedPagePath || visit.page_path || 'Unknown');
-  const trend = buildTrend(visits, periodType, rangeStart);
-
-  startPage();
-  paragraph(`Generated ${new Date().toLocaleString()}  |  ${visits.length.toLocaleString()} logged visits in scope`);
-  const kpis = [
-    ['Logged visits', totalVisits],
-    ['Human visits', humanVisits.length],
-    ['Automated visits', automatedVisits.length],
-    ['Unclassified', unclassifiedVisits]
-  ];
-  const cardGap = 9;
-  const cardWidth = (PAGE_WIDTH - MARGIN * 2 - cardGap * 3) / 4;
-  kpis.forEach(([label, value], index) => {
-    const x = MARGIN + index * (cardWidth + cardGap);
-    rect(x, cursorY, cardWidth, 46, '#f1f5f9');
-    text(x + 8, cursorY + 7, label, 7, COLORS.muted);
-    text(x + 8, cursorY + 21, Number(value).toLocaleString(), 14, COLORS.navy);
-  });
-  cursorY += 62;
-
-  heading('Traffic Intelligence', 'Traffic classification, source, device, platform, operating system, and page-path breakdowns.');
-  addGroupedChart('Visit classification over time', trend, [
-    { key: 'human', label: 'Human', color: COLORS.blue },
-    { key: 'automated', label: 'Automated', color: COLORS.purple },
-    { key: 'unclassified', label: 'Unclassified', color: COLORS.gray }
-  ]);
-  addTable('Visit chart data by time interval', trend.map((item) => ({
-    label: item.label,
-    detail: `Human ${item.human}; Automated ${item.automated}; Unclassified ${item.unclassified}`,
-    count: item.total
-  })));
-  addBars('Top traffic sources', sourceCounts, COLORS.blue);
-  addTable('Traffic sources (all)', sourceCounts);
-  addTable('Device types', deviceCounts);
-  addTable('Operating systems', osCounts);
-  addTable('Page paths', pageCounts);
-
-  heading('Visit Geography', 'Country and city counts include only visits classified as human.');
-  addBars('Human visits by country', countryCounts, COLORS.orange);
-  addTable('Countries', countryCounts);
-  addTable('Cities', cityCounts);
-
-  heading('Visits by category', 'Only human-classified visits to matching article, gallery, and video routes are included.');
-  addGroupedChart('Human visits by content category', trend, [
-    { key: 'article', label: 'Article', color: COLORS.gold },
-    { key: 'gallery', label: 'Gallery', color: COLORS.orange },
-    { key: 'video', label: 'Video', color: COLORS.red }
-  ]);
-  addTable('Category chart data by time interval', trend.map((item) => ({
-    label: item.label,
-    detail: `Article ${item.article}; Gallery ${item.gallery}; Video ${item.video}`,
-    count: item.article + item.gallery + item.video
-  })));
-  addTable('Human visits by category', categories);
+  const articleTotal = categoryCounts[0].count;
+  const galleryTotal = categoryCounts[1].count;
+  const videoTotal = categoryCounts[2].count;
 
   const locationName = (record) => {
     if (String(record.type || '').trim().toLowerCase() === 'video') {
-      return record.video_title || (record.video_id ? `Video clip ${record.video_id}` : 'Video clip');
+      return record.video_title || (record.video_id ? 'Video clip ' + record.video_id : 'Video clip');
     }
-    return relatedRecord(record, 'travel_bucket_list')?.place_name || 'Unknown Location';
+    return relatedRecord(record, 'travel_bucket_list')?.place_name || 'Unknown location';
   };
-  const videoName = (record) => relatedRecord(record, 'hub_videos')?.title || record.video_title || (record.video_id ? `Video ${record.video_id}` : 'Unknown Video');
-  const locationLikesList = aggregateInteractions(locationLikes, locationName, (record) => relatedRecord(record, 'travel_bucket_list')?.category || '');
-  const locationSharesList = aggregateInteractions(locationShares, locationName, (record) => `${String(record.type || '').trim().toLowerCase() === 'video' ? 'Video Clip' : relatedRecord(record, 'travel_bucket_list')?.category || 'Location'} | ${record.country || 'Unknown country'}`);
-  const videoLikesList = aggregateInteractions(videoLikes, videoName);
-  const videoSharesList = aggregateInteractions(videoShares, videoName);
+  const videoName = (record) => relatedRecord(record, 'hub_videos')?.title || record.video_title || (record.video_id ? 'Video ' + record.video_id : 'Unknown video');
+  const locationLikeRanks = aggregateInteractions(locationLikes, locationName);
+  const locationShareRanks = aggregateInteractions(locationShares, locationName);
+  const videoLikeRanks = aggregateInteractions(videoLikes, videoName);
+  const videoShareRanks = aggregateInteractions(videoShares, videoName);
 
-  heading('Location Likes');
-  addBars('Most liked locations', locationLikesList, COLORS.rose);
-  addTable('Location likes by place', locationLikesList);
-  heading('Location Shares');
-  addBars('Most shared locations', locationSharesList, COLORS.green);
-  addTable('Location shares by place and country', locationSharesList);
-  heading('Video Likes');
-  addBars('Most liked videos', videoLikesList, COLORS.purple);
-  addTable('Video likes by title', videoLikesList);
-  heading('Video Shares');
-  addBars('Most shared videos', videoSharesList, COLORS.cyan);
-  addTable('Video shares by title', videoSharesList);
-
-  const activeSubscribers = subscribers.filter((item) => item.is_active !== false).length;
   const pendingComments = comments.filter((item) => !item.reply_text);
-  const approvalRows = suggestions.map((item) => ({
-    label: item.place_name || 'Unnamed suggestion',
-    detail: item.category || 'New location',
-    count: 1
-  }));
-  const commentRows = pendingComments.map((item) => ({
-    label: relatedRecord(item, 'travel_bucket_list')?.place_name || 'General entry',
-    detail: item.comment_text || '',
-    count: 1
-  }));
-  const subscriberRows = subscribers.map((item) => ({
-    label: item.is_active === false ? 'Inactive subscriber' : 'Active subscriber',
-    detail: formatDate(new Date(item.subscribed_at)),
-    count: 1
-  }));
-  heading('Audience and Pending Activity');
-  paragraph(`Subscribers: ${subscribers.length.toLocaleString()} total (${activeSubscribers.toLocaleString()} active, ${(subscribers.length - activeSubscribers).toLocaleString()} inactive). Pending comments: ${pendingComments.length.toLocaleString()}. Pending suggestions: ${suggestions.length.toLocaleString()}.`);
-  addTable('Subscriber records (email addresses omitted)', subscriberRows, { maxRows: 100 });
-  addTable('Pending comments', commentRows, { maxRows: 100 });
-  addTable('Pending suggestions', approvalRows, { maxRows: 100 });
+  const commentRanks = aggregateInteractions(pendingComments, (item) => relatedRecord(item, 'travel_bucket_list')?.place_name || 'General entry');
+  const suggestionRanks = aggregateInteractions(suggestions, (item) => String(item.category || 'Uncategorized') + ' - ' + String(item.place_name || 'Unnamed location'));
+  const activeSubscribers = subscribers.filter((item) => item.is_active !== false).length;
+  const inactiveSubscribers = subscribers.length - activeSubscribers;
+  const maxHumanPercent = totalVisits ? Math.round(humanVisits.length * 100 / totalVisits) : 0;
+  const leadingCountry = countryCounts[0];
+  const leadingCategory = categoryCounts.slice().sort((a, b) => b.count - a.count)[0];
+
+  // Page 1: useful summary, not a dump of the dashboard's individual records.
+  let y = beginPage('Executive summary', 'A concise view of the selected reporting period');
+  text(MARGIN, y, 'Prepared ' + new Date().toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }), 8, COLORS.muted);
+  y += 24;
+  const cardGap = 9;
+  const cardWidth = (CONTENT_WIDTH - cardGap * 3) / 4;
+  [
+    ['Visits', totalVisits, COLORS.blue],
+    ['Human', humanVisits.length, COLORS.teal],
+    ['Automated', automatedVisits.length, COLORS.orange],
+    ['Unclassified', unclassifiedVisits, COLORS.gray]
+  ].forEach((metric, index) => metricCard(MARGIN + index * (cardWidth + cardGap), y, cardWidth, metric[0], metric[1], metric[2]));
+  y += 75;
+  y = heading('What stands out', MARGIN, y);
+  const insights = [
+    totalVisits ? 'Traffic classification: ' + maxHumanPercent + '% human (' + number(humanVisits.length) + '), ' + number(automatedVisits.length) + ' automated, and ' + number(unclassifiedVisits) + ' unclassified visits.' : 'No website visit records were found for this reporting period.',
+    leadingCountry ? 'Leading human audience country: ' + leadingCountry.label + ' (' + number(leadingCountry.count) + ' visits).' : 'No human visits had a country recorded.',
+    leadingCategory && leadingCategory.count ? 'Most visited tracked content: ' + leadingCategory.label + ' (' + number(leadingCategory.count) + ' human visits across articles, galleries, and videos).' : 'No human visits matched the tracked article, gallery, or video routes.'
+  ];
+  insights.forEach((insight, index) => {
+    rect(MARGIN, y, CONTENT_WIDTH, 43, index % 2 ? '#f7f9fc' : '#f0f6fb');
+    rect(MARGIN, y, 3, 43, [COLORS.blue, COLORS.orange, COLORS.purple][index]);
+    drawWrapped(insight, MARGIN + 12, y + 8, CONTENT_WIDTH - 24, 9, COLORS.ink, 13, 2);
+    y += 51;
+  });
+  y += 3;
+  y = heading('Engagement snapshot', MARGIN, y);
+  const engagement = [
+    ['Location likes', locationLikes.length, COLORS.rose],
+    ['Location shares', locationShares.length, COLORS.green],
+    ['Video likes', videoLikes.length, COLORS.purple],
+    ['Video shares', videoShares.length, COLORS.cyan]
+  ];
+  const smallGap = 8;
+  const smallWidth = (CONTENT_WIDTH - smallGap * 3) / 4;
+  engagement.forEach((metric, index) => metricCard(MARGIN + index * (smallWidth + smallGap), y, smallWidth, metric[0], metric[1], metric[2]));
+  y += 72;
+  y = heading('Audience and work queue', MARGIN, y);
+  drawWrapped('Subscribers: ' + number(subscribers.length) + ' (' + number(activeSubscribers) + ' active, ' + number(inactiveSubscribers) + ' inactive). Pending comments: ' + number(pendingComments.length) + '. Pending location suggestions: ' + number(suggestions.length) + '.', MARGIN, y, CONTENT_WIDTH, 9, COLORS.ink, 14, 3);
+  y += 55;
+  rect(MARGIN, y, CONTENT_WIDTH, 73, '#f7f9fc');
+  text(MARGIN + 12, y + 10, 'How to read this report', 8, COLORS.navy, 'F2');
+  drawWrapped('Human and automated classifications follow the dashboard user-agent rules; unknown signatures remain unclassified. Geography includes human-classified visits only. Content-category counts include human visits to recognized article, gallery, and video paths. Ranked lists show leading items, while detailed visitor or subscriber data is intentionally omitted.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
+
+  // Page 2: classification trend chart plus a compact, machine-readable exact-count table.
+  y = beginPage('Website traffic over time', 'Distinct colors identify human, automated, and unclassified visits');
+  const classificationSeries = [
+    { key: 'human', label: 'Human', color: COLORS.blue },
+    { key: 'automated', label: 'Automated', color: COLORS.orange },
+    { key: 'unclassified', label: 'Unclassified', color: COLORS.gray }
+  ];
+  y = addGroupedChart('Visits by time interval', trend, classificationSeries, MARGIN, y, CONTENT_WIDTH, 167);
+  y += 10;
+  y = addIntervalTable('Exact values by interval', trend, [
+    { key: 'human', label: 'Human', color: COLORS.blue },
+    { key: 'automated', label: 'Automated', color: COLORS.orange },
+    { key: 'unclassified', label: 'Unclassified', color: COLORS.gray },
+    { key: 'total', label: 'Total', color: COLORS.navy }
+  ], MARGIN, y, CONTENT_WIDTH);
+  drawWrapped('Automated includes known bots, crawlers, headless browsers, and declared automation. Unclassified records do not have enough browser evidence to be confidently marked human.', MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 3);
+
+  // Page 3: category chart uses the requested content colors and human visits only.
+  y = beginPage('Visits by category', 'Article, gallery, and video counts include human-classified traffic only');
+  const categorySeries = [
+    { key: 'article', label: 'Article', color: COLORS.amber },
+    { key: 'gallery', label: 'Gallery', color: COLORS.orange },
+    { key: 'video', label: 'Video', color: COLORS.red }
+  ];
+  y = addGroupedChart('Human visits by category over time', trend, categorySeries, MARGIN, y, CONTENT_WIDTH, 185);
+  y += 18;
+  y = heading('Category totals', MARGIN, y);
+  const catRows = [
+    { label: 'Article', count: articleTotal, color: COLORS.amber },
+    { label: 'Gallery', count: galleryTotal, color: COLORS.orange },
+    { label: 'Video', count: videoTotal, color: COLORS.red }
+  ];
+  const catMax = Math.max(1, ...catRows.map((entry) => entry.count));
+  catRows.forEach((entry) => {
+    text(MARGIN, y, entry.label, 9, COLORS.ink, 'F2');
+    rect(MARGIN + 82, y + 2, CONTENT_WIDTH - 143, 11, '#edf2f7');
+    if (entry.count) rect(MARGIN + 82, y + 2, (CONTENT_WIDTH - 143) * entry.count / catMax, 11, entry.color);
+    text(PAGE_WIDTH - MARGIN - 45, y, number(entry.count), 9, COLORS.ink, 'F2');
+    y += 26;
+  });
+  y += 10;
+  y = heading('Most visited pages', MARGIN, y);
+  const topPages = pageCounts.slice(0, 8);
+  if (!topPages.length) text(MARGIN, y, 'No page-path records in this period.', 8, COLORS.muted);
+  topPages.forEach((entry, index) => {
+    const path = entry.label.length > 66 ? entry.label.slice(0, 63) + '...' : entry.label;
+    text(MARGIN, y, String(index + 1) + '.', 8, COLORS.muted);
+    text(MARGIN + 20, y, path, 8, COLORS.ink);
+    text(PAGE_WIDTH - MARGIN - 43, y, number(entry.count), 8, COLORS.ink, 'F2');
+    y += 18;
+  });
+  drawWrapped('Category totals can be lower than total human visits because only recognized content routes are included.', MARGIN, Math.min(y + 4, PAGE_HEIGHT - 54), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 2);
+
+  // Page 4: ranked summaries are easier to scan than copying every dashboard row.
+  y = beginPage('Audience and traffic profile', 'Geography is limited to human-classified visits; other breakdowns describe all logged visits');
+  const gap = 24;
+  const colWidth = (CONTENT_WIDTH - gap) / 2;
+  let leftY = addRankList('Top countries', countryCounts, MARGIN, y, colWidth, { limit: 8, color: COLORS.orange, note: 'Human visits only' });
+  leftY = addRankList('Top cities', cityCounts, MARGIN, leftY + 5, colWidth, { limit: 8, color: COLORS.amber, note: 'Human visits only; country shown with city' });
+  let rightY = addRankList('Traffic sources', sourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray] });
+  rightY = addRankList('Devices', deviceCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.teal, COLORS.blue, COLORS.purple, COLORS.orange, COLORS.gray] });
+  rightY = addRankList('Operating systems', osCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.purple, COLORS.blue, COLORS.green, COLORS.orange, COLORS.gray] });
+  const profileBottom = Math.max(leftY, rightY);
+  const definitionY = Math.min(profileBottom + 8, PAGE_HEIGHT - 93);
+  rect(MARGIN, definitionY, CONTENT_WIDTH, 54, '#f7f9fc');
+  text(MARGIN + 11, definitionY + 8, 'Classification note', 8, COLORS.navy, 'F2');
+  drawWrapped('Traffic source and device breakdowns include all records in scope. Geography excludes automated and unclassified records to reduce bot-driven location counts.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
+
+  // Page 5: engagement is aggregated by title/place; no individual personal data is included.
+  y = beginPage('Engagement', 'Counts are grouped by location or video title; ranked lists show up to six leading items');
+  const twoCol = (CONTENT_WIDTH - 22) / 2;
+  const rowHeight = 186;
+  addRankList('Location likes', locationLikeRanks, MARGIN, y, twoCol, { limit: 6, color: COLORS.rose });
+  addRankList('Location shares', locationShareRanks, MARGIN + twoCol + 22, y, twoCol, { limit: 6, color: COLORS.green });
+  addRankList('Video likes', videoLikeRanks, MARGIN, y + rowHeight, twoCol, { limit: 6, color: COLORS.purple });
+  addRankList('Video shares', videoShareRanks, MARGIN + twoCol + 22, y + rowHeight, twoCol, { limit: 6, color: COLORS.cyan });
+  const interactionTotal = locationLikes.length + locationShares.length + videoLikes.length + videoShares.length;
+  const engagementNoteY = y + rowHeight * 2 + 6;
+  rect(MARGIN, engagementNoteY, CONTENT_WIDTH, 51, '#f7f9fc');
+  text(MARGIN + 11, engagementNoteY + 8, 'Engagement total: ' + number(interactionTotal), 9, COLORS.navy, 'F2');
+  drawWrapped('Location share counts group by location name; video clip shares are included under their saved video title when available. The report does not include IP addresses, emails, or raw share records.', MARGIN + 11, engagementNoteY + 25, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 2);
+
+  // Page 6: operational queue is summarized by place and category, not raw comments.
+  y = beginPage('Audience and pending activity', 'A compact operational snapshot for the selected period');
+  const pendingCards = [
+    ['Subscribers', subscribers.length, COLORS.blue],
+    ['Active', activeSubscribers, COLORS.green],
+    ['Pending comments', pendingComments.length, COLORS.orange],
+    ['Suggestions', suggestions.length, COLORS.purple]
+  ];
+  pendingCards.forEach((metric, index) => metricCard(MARGIN + index * (cardWidth + cardGap), y, cardWidth, metric[0], metric[1], metric[2]));
+  y += 82;
+  const pendingColWidth = (CONTENT_WIDTH - 22) / 2;
+  let pendingLeft = addRankList('Pending comments by location', commentRanks, MARGIN, y, pendingColWidth, { limit: 12, color: COLORS.orange, note: 'Comment text is omitted; counts represent unanswered comments' });
+  let pendingRight = addRankList('Pending suggestions', suggestionRanks, MARGIN + pendingColWidth + 22, y, pendingColWidth, { limit: 12, color: COLORS.purple, note: 'Grouped by category and suggested place' });
+  const pendingBottom = Math.max(pendingLeft, pendingRight);
+  const closingY = Math.min(pendingBottom + 17, PAGE_HEIGHT - 103);
+  line(MARGIN, closingY, PAGE_WIDTH - MARGIN, closingY, COLORS.grid, 0.7);
+  drawWrapped('Report design: summarized counts, ranked highlights, and labeled chart values are kept as selectable text for screen readers, searching, copying, and AI-assisted review. Personal subscriber details and raw comment content are excluded.', MARGIN, closingY + 10, CONTENT_WIDTH, 7.5, COLORS.muted, 11, 4);
 
   pages.push(operations.join('\n'));
   pages.forEach((page, index) => {
-    pages[index] = `${page}\n${rgb(COLORS.muted)} rg BT /F1 7 Tf 1 0 0 1 ${MARGIN} 24 Tm (My Journal View - Dashboard report) Tj ET\n${rgb(COLORS.muted)} rg BT /F1 7 Tf 1 0 0 1 ${PAGE_WIDTH - MARGIN - 54} 24 Tm (Page ${index + 1} of ${pages.length}) Tj ET`;
+    const footer = rgb(COLORS.muted) + ' rg BT /F1 7 Tf 1 0 0 1 ' + MARGIN + ' 19 Tm (My Journal View - ' + escapePdfText(reportLabel || 'Dashboard report') + ') Tj ET\n'
+      + rgb(COLORS.muted) + ' rg BT /F1 7 Tf 1 0 0 1 ' + (PAGE_WIDTH - MARGIN - 58) + ' 19 Tm (Page ' + (index + 1) + ' of ' + pages.length + ') Tj ET';
+    pages[index] = page + '\n' + footer;
   });
 
   const objects = [];
-  objects[1] = '<< /Type /Catalog /Pages 2 0 R >>';
-  const fontId = 3;
-  objects[fontId] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objects[1] = '<< /Type /Catalog /Pages 2 0 R /Lang (en-US) >>';
+  const regularFontId = 3;
+  const boldFontId = 4;
+  objects[regularFontId] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objects[boldFontId] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
   const pageRefs = [];
   pages.forEach((content, index) => {
-    const pageId = 4 + index * 2;
+    const pageId = 5 + index * 2;
     const contentId = pageId + 1;
-    pageRefs.push(`${pageId} 0 R`);
-    const stream = `${content}\n`;
-    objects[pageId] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`;
-    objects[contentId] = `<< /Length ${stream.length} >>\nstream\n${stream}endstream`;
+    pageRefs.push(pageId + ' 0 R');
+    const stream = content + '\n';
+    objects[pageId] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + PAGE_WIDTH + ' ' + PAGE_HEIGHT + '] /Resources << /Font << /F1 ' + regularFontId + ' 0 R /F2 ' + boldFontId + ' 0 R >> >> /Contents ' + contentId + ' 0 R >>';
+    objects[contentId] = '<< /Length ' + stream.length + ' >>\nstream\n' + stream + 'endstream';
   });
-  objects[2] = `<< /Type /Pages /Kids [${pageRefs.join(' ')}] /Count ${pages.length} >>`;
+  objects[2] = '<< /Type /Pages /Kids [' + pageRefs.join(' ') + '] /Count ' + pages.length + ' >>';
+  objects[objects.length] = '<< /Title (' + escapePdfText('My Journal View Dashboard Report') + ') /Subject (' + escapePdfText(reportLabel || '') + ') /Creator (My Journal Admin) /Producer (My Journal Admin) >>';
+  const infoId = objects.length - 1;
 
   let pdf = '%PDF-1.4\n%PDF-ASCII\n';
   const offsets = [0];
   for (let id = 1; id < objects.length; id += 1) {
     offsets[id] = pdf.length;
-    pdf += `${id} 0 obj\n${objects[id]}\nendobj\n`;
+    pdf += id + ' 0 obj\n' + objects[id] + '\nendobj\n';
   }
   const xrefOffset = pdf.length;
-  pdf += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
-  for (let id = 1; id < objects.length; id += 1) {
-    pdf += `${String(offsets[id]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  pdf += 'xref\n0 ' + objects.length + '\n0000000000 65535 f \n';
+  for (let id = 1; id < objects.length; id += 1) pdf += String(offsets[id]).padStart(10, '0') + ' 00000 n \n';
+  pdf += 'trailer\n<< /Size ' + objects.length + ' /Root 1 0 R /Info ' + infoId + ' 0 R >>\nstartxref\n' + xrefOffset + '\n%%EOF';
   return new Blob([pdf], { type: 'application/pdf' });
 };
