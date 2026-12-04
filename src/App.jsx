@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import QRCodeGenerator from 'qrcode';
 import { generateCleanSlug } from './utils.js';
 import { logClientError } from './errorLogger.js';
+import { createDashboardReportPdf } from './dashboardReportPdf.js';
 
 // Load the mapping stack only when a map is opened. These libraries account
 // for a large part of the initial bundle and are not needed on other tabs.
@@ -319,6 +320,15 @@ const getTrafficContentCategory = (pagePath = '') => {
   if (/^\/videos?(?:\/|$)/.test(path)) return 'video';
   return null;
 };
+
+const toLocalDateInputValue = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const toLocalMonthInputValue = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 
 const isTrafficFlagSet = (value) => value === true
   || value === 1
@@ -1660,6 +1670,12 @@ function App() {
   const [activeTab, setActiveTab] = useState('places');
   const [trafficChartYear, setTrafficChartYear] = useState('');
   const [trafficChartMonth, setTrafficChartMonth] = useState('');
+  const [dashboardReportOpen, setDashboardReportOpen] = useState(false);
+  const [dashboardReportPeriod, setDashboardReportPeriod] = useState('monthly');
+  const [dashboardReportDate, setDashboardReportDate] = useState(() => toLocalDateInputValue());
+  const [dashboardReportMonth, setDashboardReportMonth] = useState(() => toLocalMonthInputValue());
+  const [dashboardReportYear, setDashboardReportYear] = useState(() => String(new Date().getFullYear()));
+  const [dashboardReportGenerating, setDashboardReportGenerating] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [referenceArticleSearch, setReferenceArticleSearch] = useState('');
   const [referenceArticlesLoading, setReferenceArticlesLoading] = useState(false);
@@ -6805,6 +6821,129 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     };
   });
 
+  const dashboardReportDataYears = [
+    ...analyticsData,
+    ...likesData,
+    ...sharesData,
+    ...videoLikesData,
+    ...videoSharesData,
+    ...subscribersData,
+    ...allComments,
+    ...pendingApprovals
+  ].map((item) => {
+    const rawDate = item?.created_at || item?.subscribed_at;
+    const date = rawDate ? new Date(rawDate) : null;
+    return date && Number.isFinite(date.getTime()) ? date.getFullYear() : null;
+  }).filter((year) => year !== null);
+  const dashboardReportYearOptions = [...new Set([
+    ...dashboardStats.trafficYearOptions,
+    ...dashboardReportDataYears,
+    new Date().getFullYear()
+  ])].sort((a, b) => b - a);
+
+  const generateDashboardPdfReport = async () => {
+    if (dashboardReportGenerating) return;
+    setDashboardReportGenerating(true);
+    try {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+      let rangeStart = null;
+      let rangeEnd = null;
+      let reportLabel = 'Overall report';
+
+      if (dashboardReportPeriod === 'daily') {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dashboardReportDate)) throw new Error('Choose a valid report date.');
+        rangeStart = new Date(`${dashboardReportDate}T00:00:00`);
+        rangeEnd = new Date(rangeStart);
+        rangeEnd.setDate(rangeEnd.getDate() + 1);
+        reportLabel = `Daily report - ${rangeStart.toLocaleDateString()}`;
+      } else if (dashboardReportPeriod === 'monthly') {
+        if (!/^\d{4}-\d{2}$/.test(dashboardReportMonth)) throw new Error('Choose a valid report month.');
+        const [year, month] = dashboardReportMonth.split('-').map(Number);
+        if (month < 1 || month > 12) throw new Error('Choose a valid report month.');
+        rangeStart = new Date(year, month - 1, 1);
+        rangeEnd = new Date(year, month, 1);
+        reportLabel = `Monthly report - ${rangeStart.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}`;
+      } else if (dashboardReportPeriod === 'yearly') {
+        const year = Number(dashboardReportYear);
+        rangeStart = new Date(year, 0, 1);
+        rangeEnd = new Date(year + 1, 0, 1);
+        reportLabel = `Yearly report - ${year}`;
+      }
+
+      if (rangeStart && !Number.isFinite(rangeStart.getTime())) throw new Error('Choose a valid report period.');
+      const filterByPeriod = (items, dateField = 'created_at') => (Array.isArray(items) ? items : []).filter((item) => {
+        if (!rangeStart) return true;
+        const timestamp = Date.parse(item?.[dateField] || '');
+        return Number.isFinite(timestamp) && timestamp >= rangeStart.getTime() && timestamp < rangeEnd.getTime();
+      });
+
+      const visits = filterByPeriod(analyticsData).map((visit) => {
+        const traffic = parseUATrafficSource(visit);
+        const ua = String(visit.user_agent || '').toLowerCase();
+        let device = 'Desktop';
+        if (/tablet|ipad/.test(ua)) device = 'Tablet';
+        else if (/mobile|android|iphone/.test(ua)) device = 'Mobile';
+        if (traffic.isBot) device = 'Server';
+        let os = 'Other';
+        if (ua.includes('windows')) os = 'Windows';
+        else if (ua.includes('android')) os = 'Android';
+        else if (ua.includes('iphone') || ua.includes('ipad')) os = 'iOS';
+        else if (ua.includes('mac os')) os = 'macOS';
+        else if (ua.includes('linux')) os = 'Linux';
+        if (traffic.isBot) os = 'Server OS';
+        const cleanPath = String(visit.page_path || 'Unknown').split(/[?#]/)[0].trim().toLowerCase();
+        const normalizedPagePath = cleanPath.includes('/')
+          ? cleanPath.split('/').map((part) => part.trim()).join('/')
+          : cleanPath;
+        return {
+          ...visit,
+          ...traffic,
+          source: traffic.source || 'Direct',
+          device,
+          os,
+          category: getTrafficContentCategory(visit.page_path),
+          country: visit.country === 'The Netherlands' ? 'Netherlands' : visit.country || 'Unknown',
+          city: visit.city || '',
+          normalizedPagePath
+        };
+      });
+
+      const blob = createDashboardReportPdf({
+        reportLabel,
+        periodType: dashboardReportPeriod,
+        rangeStart,
+        visits,
+        locationLikes: filterByPeriod(likesData),
+        locationShares: filterByPeriod(sharesData),
+        videoLikes: filterByPeriod(videoLikesData),
+        videoShares: filterByPeriod(videoSharesData),
+        subscribers: filterByPeriod(subscribersData, 'subscribed_at'),
+        comments: filterByPeriod(allComments),
+        suggestions: filterByPeriod(pendingApprovals)
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = `my-journal-dashboard-${dashboardReportPeriod}-${toLocalDateInputValue()}.pdf`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      setDashboardReportOpen(false);
+      triggerToast('Dashboard PDF report downloaded.');
+    } catch (error) {
+      console.error('Dashboard PDF report generation failed:', error);
+      logClientError(error, {
+        errorType: 'Dashboard PDF report',
+        source: 'Dashboard report export',
+        context: { period: dashboardReportPeriod }
+      });
+      triggerToast(error?.message || 'Could not generate the Dashboard PDF report.');
+    } finally {
+      setDashboardReportGenerating(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab !== 'dashboard' || !dashboardTrafficMapContainerRef.current) return undefined;
     let cancelled = false;
@@ -9194,6 +9333,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <h1 className="text-2xl font-black text-slate-900 italic uppercase tracking-tighter">System Overview</h1>
                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Real-time journal analytics</p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setDashboardReportOpen(true)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-4 py-2.5 text-[10px] font-black uppercase tracking-wide text-blue-700 shadow-sm transition hover:border-blue-300 hover:bg-blue-50"
+                  >
+                    <Icon name="file-text" className="h-4 w-4" />
+                    Generate report
+                  </button>
                 </div>
 
                 {/* Quick Metric Pills */}
@@ -9621,17 +9768,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   <div className="mb-5">
                     <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Content Categories</p>
                     <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Visits by category</h2>
-                    <p className="mt-1 text-xs font-medium text-slate-500">Likely human visits to article, gallery, and video pages. Automated and unclassified visits, plus other page paths, are excluded.</p>
+                    <p className="mt-1 text-xs font-medium text-slate-500">Only visits classified as human are counted for article, gallery, and video pages. Automated, unclassified, and other page visits are excluded.</p>
                   </div>
                   <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                     <TrafficContentCategoryChart
                       title={`Category visits by date · ${selectedTrafficMonthLabel}`}
-                      subtitle="Daily counts for the selected month. Hover over a bar for exact counts."
+                      subtitle="Daily human visit counts for the selected month. Hover over a bar for exact counts."
                       data={dailyCategoryTrafficChartData}
                     />
                     <TrafficContentCategoryChart
                       title={`Category visits by month · ${selectedTrafficYear}`}
-                      subtitle="Monthly counts for the selected year, including months with no recorded visits."
+                      subtitle="Monthly human visit counts for the selected year, including months with no recorded visits."
                       data={monthlyCategoryTrafficChartData}
                     />
                   </div>
@@ -10102,6 +10249,69 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             </div>
           );
         })()}
+
+      {activeTab === 'dashboard' && dashboardReportOpen && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+          <div role="dialog" aria-modal="true" aria-labelledby="dashboard-report-title" className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl">
+            <div className="mb-5 flex items-start justify-between gap-4">
+              <div>
+                <h2 id="dashboard-report-title" className="text-lg font-black text-slate-900">Generate Dashboard report</h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500">Choose a reporting period. The PDF includes charts and text-based lists that can be searched, copied, or read by AI tools.</p>
+              </div>
+              <button type="button" onClick={() => setDashboardReportOpen(false)} aria-label="Close report dialog" className="rounded-xl p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700">
+                <Icon name="x" className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <label className="grid gap-1.5 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                Report period
+                <select
+                  value={dashboardReportPeriod}
+                  onChange={(event) => setDashboardReportPeriod(event.target.value)}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold normal-case tracking-normal text-slate-800 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                >
+                  <option value="daily">Daily</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="yearly">Yearly</option>
+                  <option value="overall">Overall</option>
+                </select>
+              </label>
+
+              {dashboardReportPeriod === 'daily' && (
+                <label className="grid gap-1.5 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                  Date
+                  <input type="date" value={dashboardReportDate} onChange={(event) => setDashboardReportDate(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold normal-case tracking-normal text-slate-800 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100" />
+                </label>
+              )}
+
+              {dashboardReportPeriod === 'monthly' && (
+                <label className="grid gap-1.5 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                  Month
+                  <input type="month" value={dashboardReportMonth} onChange={(event) => setDashboardReportMonth(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold normal-case tracking-normal text-slate-800 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100" />
+                </label>
+              )}
+
+              {dashboardReportPeriod === 'yearly' && (
+                <label className="grid gap-1.5 text-[10px] font-black uppercase tracking-wider text-slate-500">
+                  Year
+                  <select value={dashboardReportYear} onChange={(event) => setDashboardReportYear(event.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold normal-case tracking-normal text-slate-800 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-100">
+                    {dashboardReportYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}
+                  </select>
+                </label>
+              )}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button type="button" onClick={() => setDashboardReportOpen(false)} disabled={dashboardReportGenerating} className="rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50">Cancel</button>
+              <button type="button" onClick={() => void generateDashboardPdfReport()} disabled={dashboardReportGenerating} className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-black uppercase tracking-wide text-white shadow-lg shadow-blue-200 transition hover:bg-blue-700 disabled:cursor-wait disabled:opacity-60">
+                <Icon name={dashboardReportGenerating ? 'refresh-cw' : 'download'} className={`h-4 w-4 ${dashboardReportGenerating ? 'animate-spin' : ''}`} />
+                {dashboardReportGenerating ? 'Creating PDF' : 'Download PDF'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {activeTab === 'error-logs' && (
         <div className="h-full w-full overflow-hidden bg-slate-50 p-3 sm:p-6">
