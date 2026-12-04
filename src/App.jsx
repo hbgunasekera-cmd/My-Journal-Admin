@@ -9333,14 +9333,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <h1 className="text-2xl font-black text-slate-900 italic uppercase tracking-tighter">System Overview</h1>
                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Real-time journal analytics</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setDashboardReportOpen(true)}
-                    className="inline-flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-4 py-2.5 text-[10px] font-black uppercase tracking-wide text-blue-700 shadow-sm transition hover:border-blue-300 hover:bg-blue-50"
-                  >
-                    <Icon name="file-text" className="h-4 w-4" />
-                    Generate report
-                  </button>
                 </div>
 
                 {/* Quick Metric Pills */}
@@ -9352,6 +9344,18 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       refreshAt={nextAutoRefreshAt}
                       totalTime={REFRESH_INTERVAL_SECONDS}
                     />
+
+                    <div className={SUMMARY_DIVIDER_CLASS} />
+
+                    <button
+                      type="button"
+                      onClick={() => setDashboardReportOpen(true)}
+                      title="Generate dashboard report"
+                      aria-label="Generate dashboard report"
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-blue-300 transition hover:bg-slate-800 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300"
+                    >
+                      <Icon name="file-text" className="h-4 w-4" />
+                    </button>
 
                     <div className={SUMMARY_DIVIDER_CLASS} />
 
