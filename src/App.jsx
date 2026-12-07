@@ -446,19 +446,7 @@ const parseUATrafficSource = (v = {}) => {
   }
 
   const classification = isBot ? 'Automated' : isHuman ? 'Human' : 'Unclassified';
-  const classificationReason = detectedBotSource
-    ? `Automated user-agent match: ${detectedBotSource}`
-    : webdriverSignal
-      ? 'Browser reported webdriver automation'
-      : declaredAutomation
-        ? 'Record contains an automation flag'
-        : isHuman
-          ? 'Recognized browser user-agent with no automation signal'
-          : webdriverFlag === null
-            ? 'No webdriver signal was stored for this visit'
-          : 'Insufficient browser or automation evidence';
-
-  return { source, isBot, isHuman, classification, classificationReason };
+  return { source, isBot, isHuman, classification };
 };
 
 const hasVisitMetadataValue = (value) => {
@@ -6707,8 +6695,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         source: finalSource,
         isBot,
         isHuman,
-        classification,
-        classificationReason
+        classification
       } = parseUATrafficSource(v);
 
       // 5. Device and OS Resolution
@@ -6738,7 +6725,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification,
-        classificationReason,
         loyaltyStatus,
         country,
         region: v.region || "",
@@ -9823,20 +9809,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                     {/* Traffic Type Breakdown */}
                     <div>
-                      <p
-                        title="Human requires a recognized browser user-agent, an explicit is_webdriver=false value, and no crawler or automation signal. Automated includes known crawler user-agents, explicit automation flags, or is_webdriver=true."
-                        className="text-[9px] font-black uppercase text-slate-500 mb-3 border-b border-slate-700 pb-1 tracking-wider"
-                      >
+                      <p className="text-[9px] font-black uppercase text-slate-500 mb-3 border-b border-slate-700 pb-1 tracking-wider">
                         Traffic Type
                       </p>
-                      <p className="mb-2 text-[9px] leading-relaxed text-slate-400">
-                        Human requires a recognized browser, is_webdriver=false, and no crawler signal. Missing evidence stays Unclassified.
-                      </p>
-                      {dashboardStats.latest?.classificationReason && (
-                        <p className="mb-2 truncate text-[9px] text-slate-500" title={dashboardStats.latest.classificationReason}>
-                          Latest visit: {dashboardStats.latest.classificationReason}
-                        </p>
-                      )}
                       <div className="space-y-2">
                         {(dashboardStats.trafficType || []).map(([type, count]) => {
                           const isLatestTraffic =
