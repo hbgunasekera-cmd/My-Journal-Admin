@@ -293,7 +293,7 @@ const TRAFFIC_BOT_RULES = [
   { source: 'Meta Scraper', patterns: ['facebookexternalhit', 'facebookbot', 'facebot', 'meta-externalagent', 'meta-externalfetcher', 'meta-webindexer', 'meta-externalads'] },
   { source: 'Twitter Bot', patterns: ['twitterbot'] },
   { source: 'Bing Bot', patterns: ['bingbot', 'msnbot'] },
-  { source: 'AI Crawler', patterns: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'claudebot', 'claude-user', 'anthropic-ai', 'perplexitybot', 'perplexity-user', 'bytespider', 'cohere-ai', 'ccbot', 'amazonbot', 'diffbot', 'petalbot', 'youbot'] },
+  { source: 'AI Crawler', patterns: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'claudebot', 'claude-user', 'anthropic-ai', 'perplexitybot', 'perplexity-user', 'bytespider', 'cohere-ai', 'ccbot', 'amazonbot', 'diffbot', 'petalbot', 'youbot', 'google-notebooklm'] },
   { source: 'SEO & Audit Tool', patterns: ['ahrefsbot', 'semrushbot', 'screaming frog', 'gtmetrix', 'lighthouse', 'pagespeed', 'siteaudit', 'sitechecker', 'dataforseobot', 'dotbot', 'majestic', 'rogerbot', 'sistrix'] },
   { source: 'Monitoring Service', patterns: ['uptimerobot', 'pingdom', 'statuscake', 'better uptime', 'betteruptime', 'datadog', 'newrelicpinger', 'site24x7', 'checkly', 'healthchecks', 'elb-healthchecker', 'kube-probe'] },
   { source: 'Link Preview Bot', patterns: ['whatsapp', 'telegrambot', 'slackbot', 'discordbot', 'linkedinbot'] },
@@ -302,7 +302,9 @@ const TRAFFIC_BOT_RULES = [
   { source: 'Automated Client', patterns: ['python-requests', 'python-urllib', 'go-http-client', 'scrapy', 'curl/', 'wget/', 'node-fetch', 'axios/', 'undici', 'httpx/', 'aiohttp', 'okhttp', 'apache-httpclient', 'libwww-perl', 'mechanize', 'java/'] },
   { source: 'Pinterest Bot', patterns: ['pinterestbot'] },
   { source: 'Other Search Engine', patterns: ['baiduspider', 'yandexbot', 'duckduckbot', 'slurp', 'sogou', 'seznambot', 'naverbot', 'daumoa'] },
-  { source: 'Generic Bot', patterns: ['bot', 'spider', 'crawl', 'fetcher', 'scraper', 'scanner', 'ia_archiver'] }
+  // Keep the crawler rules aligned with the client visit logger, which omits
+  // search and link-preview fetches before writing page_visits.
+  { source: 'Generic Bot', patterns: ['bot', 'spider', 'crawl', 'fetcher', 'scraper', 'scanner', 'preview', 'webindexer', 'ia_archiver'] }
 ];
 // Require a specific browser or recognizable in-app browser token. Mozilla/5.0
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
@@ -370,30 +372,37 @@ const toLocalDateInputValue = (date = new Date()) => {
 
 const toLocalMonthInputValue = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 
-const isTrafficFlagSet = (value) => value === true
-  || value === 1
-  || ['true', '1', 't', 'yes', 'y'].includes(String(value ?? '').trim().toLowerCase());
+const readTrafficFlag = (value) => {
+  if (value === true || value === 1 || ['true', '1', 't', 'yes', 'y'].includes(String(value ?? '').trim().toLowerCase())) return true;
+  if (value === false || value === 0 || ['false', '0', 'f', 'no', 'n'].includes(String(value ?? '').trim().toLowerCase())) return false;
+  return null;
+};
 
 const parseUATrafficSource = (v = {}) => {
-  const rawUA = v.user_agent || '';
+  const rawUA = typeof v.user_agent === 'string' ? v.user_agent : '';
   const lowerUA = rawUA.toLowerCase();
-  const referrer = (v.referrer || '').toLowerCase();
-  const rawPath = (v.page_path || 'Unknown').toLowerCase();
-  const utmSource = (v.utm_source || v.source || '').toLowerCase();
-  const utmMedium = (v.utm_medium || v.medium || '').toLowerCase();
+  const referrer = String(v.referrer || '').toLowerCase();
+  const rawPath = String(v.page_path || 'Unknown').toLowerCase();
+  const utmSource = String(v.utm_source || v.source || '').toLowerCase();
+  const utmMedium = String(v.utm_medium || v.medium || '').toLowerCase();
   const subscriberToken = v.subscriber_email || v.sub_id || '';
   const detectedBotSource = TRAFFIC_BOT_RULES.find((rule) =>
     rule.patterns.some((pattern) => lowerUA.includes(pattern))
   )?.source || null;
-  const webdriverSignal = isTrafficFlagSet(v.is_webdriver);
-  const declaredAutomation = isTrafficFlagSet(v.is_bot)
-    || isTrafficFlagSet(v.is_automated)
-    || isTrafficFlagSet(v.is_crawler)
+  const webdriverFlag = readTrafficFlag(v.is_webdriver);
+  const webdriverSignal = webdriverFlag === true;
+  const declaredAutomation = readTrafficFlag(v.is_bot) === true
+    || readTrafficFlag(v.is_automated) === true
+    || readTrafficFlag(v.is_crawler) === true
     || /\b(bot|crawler|spider|automated|headless|monitoring|scanner)\b/i.test(String(v.traffic_type || v.visitor_type || ''));
   const isBot = Boolean(detectedBotSource)
     || webdriverSignal
     || declaredAutomation;
-  const isHuman = !isBot && TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
+  const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
+  // The client logger writes this boolean for every page visit. A missing
+  // value is not proof of a human visit, so leave legacy/incomplete rows
+  // unclassified unless the stored signal explicitly says false.
+  const isHuman = !isBot && webdriverFlag === false && recognizedBrowser;
 
   let source;
   if (isBot) {
@@ -436,7 +445,26 @@ const parseUATrafficSource = (v = {}) => {
     source = 'Direct';
   }
 
-  return { source, isBot, isHuman };
+  const classification = isBot ? 'Automated' : isHuman ? 'Human' : 'Unclassified';
+  const classificationReason = detectedBotSource
+    ? `Automated user-agent match: ${detectedBotSource}`
+    : webdriverSignal
+      ? 'Browser reported webdriver automation'
+      : declaredAutomation
+        ? 'Record contains an automation flag'
+        : isHuman
+          ? 'Recognized browser user-agent with no automation signal'
+          : webdriverFlag === null
+            ? 'No webdriver signal was stored for this visit'
+          : 'Insufficient browser or automation evidence';
+
+  return { source, isBot, isHuman, classification, classificationReason };
+};
+
+const hasVisitMetadataValue = (value) => {
+  if (value === null || value === undefined) return false;
+  const normalized = String(value).trim();
+  return Boolean(normalized) && !/^(?:unknown|xx|t1|n\/a|null)$/i.test(normalized);
 };
 
 const normalizeTrafficPagePath = (path = '') => String(path).toLowerCase().split('?')[0];
@@ -6653,7 +6681,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     const knownUsers = new Set();
 
     const parseUA = (v = {}) => {
-      const rawUA = v.user_agent || "";
+      const rawUA = typeof v.user_agent === 'string' ? v.user_agent : "";
       const lowerUA = rawUA.toLowerCase();
       const rawPath = (v.page_path || 'Unknown').toLowerCase();
 
@@ -6664,16 +6692,24 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       const city = v.city || "";
       const country = v.country === "The Netherlands" ? "Netherlands" : (v.country || "Unknown");
 
-      const fingerprint = `${ip}_${rawUA}`;
-
-      // 1. Loyalty Tracking
-      let loyaltyStatus = "Returning User";
-      if (fingerprint !== "_" && !knownUsers.has(fingerprint)) {
+      // Only infer loyalty when both fields from the visitor metadata request
+      // are present. A missing IP must not merge unrelated visitors together.
+      const fingerprint = hasVisitMetadataValue(ip) && hasVisitMetadataValue(rawUA)
+        ? `${ip}_${rawUA}`
+        : null;
+      let loyaltyStatus = fingerprint ? "Returning User" : "Unverified";
+      if (fingerprint && !knownUsers.has(fingerprint)) {
         knownUsers.add(fingerprint);
         loyaltyStatus = "Unique Visit";
       }
 
-      const { source: finalSource, isBot, isHuman } = parseUATrafficSource(v);
+      const {
+        source: finalSource,
+        isBot,
+        isHuman,
+        classification,
+        classificationReason
+      } = parseUATrafficSource(v);
 
       // 5. Device and OS Resolution
       let type = 'Desktop';
@@ -6701,6 +6737,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         os,
         isBot,
         isHuman,
+        classification,
+        classificationReason,
         loyaltyStatus,
         country,
         region: v.region || "",
@@ -6784,6 +6822,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       .sort((a, b) => b.visits - a.visits || a.country.localeCompare(b.country));
 
     const latestMetrics = parsedData.length > 0 ? parsedData[parsedData.length - 1] : null;
+    const metadataCoverage = [
+      ['IP address', 'ip_address'],
+      ['Country', 'country'],
+      ['Region', 'region'],
+      ['City', 'city'],
+      ['Browser user-agent', 'user_agent'],
+      ['Webdriver flag', 'is_webdriver']
+    ].map(([label, field]) => [
+      label,
+      parsedData.filter((visit) => hasVisitMetadataValue(visit[field])).length
+    ]);
     const firstVisitAt = safeAnalytics.reduce((earliest, visit) => {
       const timestamp = Date.parse(visit?.created_at || '');
       return Number.isFinite(timestamp) && (earliest === null || timestamp < earliest) ? timestamp : earliest;
@@ -6902,10 +6951,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       sources: getSortedMetrics(parsedData, 'source'),
       deviceTypes: getSortedMetrics(parsedData, 'type'),
       loyalty: getSortedMetrics(parsedData, 'loyaltyStatus'),
+      metadataCoverage,
       pageHistory: getSortedMetrics(parsedData, 'normalizedPagePath')
         .filter(([path, count]) => count > 0 && path && path !== 'unknown'),
       os: getSortedMetrics(parsedData, 'os'),
-      trafficType: getSortedMetrics(parsedData, v => v.isBot ? 'Automated' : v.isHuman ? 'Human' : 'Unclassified'),
+      trafficType: getSortedMetrics(parsedData, 'classification'),
       likesSummary: aggregateLocationData(safeLikes),
       sharesSummary: aggregateLocationData(safeShares, true),
       videoLikesSummary: aggregateVideoData(safeVideoLikes),
@@ -9773,6 +9823,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       highlightValue={dashboardStats.latest?.source}
                     />
                     <MetricColumn
+                      title="Visitor Metadata"
+                      data={dashboardStats.metadataCoverage}
+                    />
+                    <MetricColumn
                       title="Visit Loyalty"
                       data={dashboardStats.loyalty}
                       highlightValue={dashboardStats.latest?.loyaltyStatus}
@@ -9785,9 +9839,20 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                     {/* Traffic Type Breakdown */}
                     <div>
-                      <p className="text-[9px] font-black uppercase text-slate-500 mb-3 border-b border-slate-700 pb-1 tracking-wider">
+                      <p
+                        title="Human requires a recognized browser user-agent, an explicit is_webdriver=false value, and no crawler or automation signal. Automated includes known crawler user-agents, explicit automation flags, or is_webdriver=true."
+                        className="text-[9px] font-black uppercase text-slate-500 mb-3 border-b border-slate-700 pb-1 tracking-wider"
+                      >
                         Traffic Type
                       </p>
+                      <p className="mb-2 text-[9px] leading-relaxed text-slate-400">
+                        Human requires a recognized browser, is_webdriver=false, and no crawler signal. Missing evidence stays Unclassified.
+                      </p>
+                      {dashboardStats.latest?.classificationReason && (
+                        <p className="mb-2 truncate text-[9px] text-slate-500" title={dashboardStats.latest.classificationReason}>
+                          Latest visit: {dashboardStats.latest.classificationReason}
+                        </p>
+                      )}
                       <div className="space-y-2">
                         {(dashboardStats.trafficType || []).map(([type, count]) => {
                           const isLatestTraffic =
