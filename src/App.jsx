@@ -314,6 +314,45 @@ const TRAFFIC_CONTENT_CATEGORY_SERIES = [
   { key: 'video', label: 'Video', color: '#ef4444' }
 ];
 
+const ENGAGEMENT_SHARE_SERIES = [
+  { key: 'articleShares', label: 'Article shares', color: '#1d4ed8' },
+  { key: 'galleryShares', label: 'Gallery shares', color: '#3b82f6' },
+  { key: 'videoShares', label: 'Video shares', color: '#60a5fa' }
+];
+
+const ENGAGEMENT_SERIES = [
+  { key: 'likes', label: 'Likes', color: '#22c55e' },
+  { key: 'shares', label: 'Shares', color: '#3b82f6' },
+  { key: 'comments', label: 'Comments', color: '#f97316' }
+];
+
+const ENGAGEMENT_COUNT_KEYS = [
+  ...ENGAGEMENT_SERIES.map((series) => series.key),
+  ...ENGAGEMENT_SHARE_SERIES.map((series) => series.key),
+  'unclassifiedShares'
+];
+
+const getShareContentCategory = (record = {}) => {
+  const metadata = [
+    record.content_type,
+    record.contentType,
+    record.share_category,
+    record.shared_content_type,
+    record.target_type,
+    record.page_type,
+    record.share_type,
+    record.type,
+    record.page_path,
+    record.url,
+    record.share_url
+  ].filter((value) => typeof value === 'string').join(' ').toLowerCase();
+
+  if (/\b(video|videos|video clip|clip)\b/.test(metadata)) return 'videoShares';
+  if (/\b(gallery|galleries|photo|photos|image|images)\b/.test(metadata)) return 'galleryShares';
+  if (/\b(article|articles|place|places|story|stories)\b/.test(metadata)) return 'articleShares';
+  return null;
+};
+
 const getTrafficContentCategory = (pagePath = '') => {
   const path = `/${String(pagePath).trim().toLowerCase().split(/[?#]/)[0].replace(/^\/+/, '')}`;
   if (/^\/gallery(?:\/|$)/.test(path)) return 'gallery';
@@ -1616,6 +1655,117 @@ const TrafficContentCategoryChart = React.memo(({ title, subtitle, data }) => {
         </svg>
         {total === 0 && (
           <p className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 text-center text-xs font-bold text-slate-400">No categorized human visits recorded for this period</p>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const EngagementTrendChart = React.memo(({ title, subtitle, data }) => {
+  const width = 900;
+  const height = 300;
+  const padding = { top: 20, right: 16, bottom: 38, left: 48 };
+  const plotWidth = width - padding.left - padding.right;
+  const plotHeight = height - padding.top - padding.bottom;
+  const getTotal = (item) => ENGAGEMENT_SERIES.reduce((sum, series) => sum + (Number(item[series.key]) || 0), 0);
+  const maxValue = Math.max(1, ...data.map((item) => Math.max(...ENGAGEMENT_SERIES.map((series) => Number(item[series.key]) || 0))));
+  const tickStep = Math.max(1, Math.ceil(maxValue / 4));
+  const axisMax = tickStep * 4;
+  const slotWidth = plotWidth / Math.max(data.length, 1);
+  const barWidth = Math.max(1, Math.min(12, (slotWidth - 8) / (ENGAGEMENT_SERIES.length + 0.5)));
+  const barGap = Math.max(1, Math.min(3, barWidth * 0.35));
+  const groupWidth = barWidth * ENGAGEMENT_SERIES.length + barGap * (ENGAGEMENT_SERIES.length - 1);
+  const yFor = (value) => padding.top + plotHeight - (value / axisMax) * plotHeight;
+  const seriesTotals = ENGAGEMENT_SERIES.reduce((totals, series) => {
+    totals[series.key] = data.reduce((sum, item) => sum + (Number(item[series.key]) || 0), 0);
+    return totals;
+  }, {});
+  const total = Object.values(seriesTotals).reduce((sum, count) => sum + count, 0);
+  const labelInterval = data.length > 24 ? 5 : data.length > 14 ? 3 : data.length > 8 ? 2 : 1;
+
+  return (
+    <div className="min-w-0 rounded-3xl border border-slate-200 bg-slate-50 p-4 sm:p-5">
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-base font-black tracking-tight text-slate-900">{title}</h3>
+          <p className="mt-1 text-[11px] font-medium text-slate-500">{subtitle}</p>
+        </div>
+        <div className="grid gap-1.5 text-[10px] font-bold text-slate-600">
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
+          {ENGAGEMENT_SERIES.map((series) => (
+            <span key={series.key} className="inline-flex items-center gap-1.5">
+              <i className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: series.color }} />
+              {series.label} {(seriesTotals[series.key] || 0).toLocaleString()}
+            </span>
+          ))}
+          <span className="inline-flex items-center gap-1.5"><i className="h-0.5 w-3 rounded-full bg-slate-500" />Total {total.toLocaleString()}</span>
+          </div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] font-semibold text-slate-500">
+            <span className="mr-0.5 uppercase tracking-wide">Shares</span>
+            {ENGAGEMENT_SHARE_SERIES.map((series) => (
+              <span key={series.key} className="inline-flex items-center gap-1.5">
+                <i className="h-2 w-2 rounded-sm" style={{ backgroundColor: series.color }} />
+                {series.label.replace(' shares', '')}
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="relative">
+        <svg className="h-56 w-full overflow-visible sm:h-64" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title}: likes, shares by content type, and comments`}>
+          {[0, 1, 2, 3, 4].map((tick) => {
+            const value = tickStep * tick;
+            const y = yFor(value);
+            return (
+              <g key={tick}>
+                <line x1={padding.left} x2={width - padding.right} y1={y} y2={y} stroke="#e2e8f0" strokeDasharray={tick === 0 ? undefined : '4 5'} />
+                <text x={padding.left - 9} y={y + 3} textAnchor="end" fill="#64748b" fontSize="10">{value.toLocaleString()}</text>
+              </g>
+            );
+          })}
+
+          {data.map((item, index) => {
+            const center = padding.left + (index + 0.5) * slotWidth;
+            const firstX = center - groupWidth / 2;
+            const showLabel = index % labelInterval === 0 || index === data.length - 1;
+            return (
+              <g key={`${item.key || item.label}-${index}`}>
+                {ENGAGEMENT_SERIES.map((series, seriesIndex) => {
+                  const value = Number(item[series.key]) || 0;
+                  const x = firstX + seriesIndex * (barWidth + barGap);
+                  if (series.key === 'shares') {
+                    let stackedValue = 0;
+                    return (
+                      <g key={series.key}>
+                        {ENGAGEMENT_SHARE_SERIES.map((shareSeries) => {
+                          const shareValue = Number(item[shareSeries.key]) || 0;
+                          const y = yFor(stackedValue + shareValue);
+                          const bottom = yFor(stackedValue);
+                          stackedValue += shareValue;
+                          return (
+                            <rect key={shareSeries.key} x={x} y={y} width={barWidth} height={Math.max(0, bottom - y)} fill={shareSeries.color}>
+                              <title>{`${item.tooltipLabel || item.label} · ${shareSeries.label}: ${shareValue} · Total shares: ${value} · Total interactions: ${getTotal(item)}`}</title>
+                            </rect>
+                          );
+                        })}
+                      </g>
+                    );
+                  }
+                  const y = yFor(value);
+                  return (
+                    <rect key={series.key} x={x} y={y} width={barWidth} height={Math.max(0, padding.top + plotHeight - y)} rx="2" fill={series.color}>
+                      <title>{`${item.tooltipLabel || item.label} · ${series.label}: ${value} · Total: ${getTotal(item)}`}</title>
+                    </rect>
+                  );
+                })}
+                {showLabel && <text x={center} y={height - 13} textAnchor="middle" fill="#64748b" fontSize="10">{item.label}</text>}
+              </g>
+            );
+          })}
+        </svg>
+        {total === 0 && (
+          <p className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 text-center text-xs font-bold text-slate-400">No likes, shares, or comments recorded for this period</p>
         )}
       </div>
     </div>
@@ -4073,7 +4223,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const [pageVisits, a, c, l, sub, sh, videoLikes, videoShares] = await Promise.all([
         fetchDashboardPageVisits(),
         supabaseClient.from('pending_approvals').select('*').order('created_at', { ascending: false }),
-        supabaseClient.from('location_comments').select('*, travel_bucket_list(place_name)').order('created_at', { ascending: false }),
+        fetchInteractionRecords('location_comments', '*, travel_bucket_list(place_name)'),
         fetchInteractionRecords('location_likes', '*, travel_bucket_list(place_name, category)'),
         supabaseClient.from('subscribers').select('*').order('subscribed_at', { ascending: false }),
         fetchInteractionRecords('location_shares', '*, travel_bucket_list(place_name, category)'),
@@ -4085,7 +4235,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       if (pageVisits !== null) setAnalyticsData(pageVisits);
       setPendingApprovals(a.data || []);
-      setAllComments(c.data || []);
+      setAllComments(c || []);
       setLikesData(l || []);
       setSubscribersData(sub.data || []);
       setSharesData(sh || []);
@@ -4254,7 +4404,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const [pageVisits, approvals, comments, likes, subscribers, shares, videoLikes, videoShares] = await Promise.all([
         fetchDashboardPageVisits(),
         supabaseClient.from('pending_approvals').select('*').order('created_at', { ascending: false }),
-        supabaseClient.from('location_comments').select('*, travel_bucket_list(place_name)').order('created_at', { ascending: false }),
+        fetchInteractionRecords('location_comments', '*, travel_bucket_list(place_name)'),
         fetchInteractionRecords('location_likes', '*, travel_bucket_list(place_name, category)'),
         supabaseClient.from('subscribers').select('*').order('subscribed_at', { ascending: false }),
         fetchInteractionRecords('location_shares', '*, travel_bucket_list(place_name, category)'),
@@ -4263,12 +4413,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
       ]);
 
       if (approvals.error) console.error('Pending approvals fetch error:', approvals.error);
-      if (comments.error) console.error('Location comments fetch error:', comments.error);
       if (subscribers.error) console.error('Subscribers fetch error:', subscribers.error);
 
       if (pageVisits !== null) setAnalyticsData(pageVisits);
       setPendingApprovals(approvals.data || []);
-      setAllComments(comments.data || []);
+      setAllComments(comments || []);
       setLikesData(likes);
       setSubscribersData(subscribers.data || []);
       setSharesData(shares);
@@ -6733,6 +6882,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       trafficYearOptions: [...trafficYears].sort((a, b) => b - a),
       defaultTrafficYear: defaultTrafficDate.getFullYear(),
       defaultTrafficMonth: defaultTrafficDate.getMonth() + 1,
+      latestTrafficTimestamp: latestTrafficDate,
       dailyTrafficByDate: Object.fromEntries(dailyTrafficByDate),
       monthlyTrafficByMonth: Object.fromEntries(monthlyTrafficByMonth),
       dailyCategoryTrafficByDate: Object.fromEntries(dailyCategoryTrafficByDate),
@@ -6763,14 +6913,77 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     };
   }, [analyticsData, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
 
-  const selectedTrafficYear = dashboardStats.trafficYearOptions.includes(Number(trafficChartYear))
+  const engagementStats = React.useMemo(() => {
+    const dailyByDate = new Map();
+    const monthlyByMonth = new Map();
+    const years = new Set([new Date().getFullYear()]);
+    let latestTimestamp = null;
+    let unclassifiedShareCount = 0;
+    const emptyCounts = () => Object.fromEntries(ENGAGEMENT_COUNT_KEYS.map((key) => [key, 0]));
+
+    const addRecord = (record, seriesKey, shareSeriesKey = null) => {
+      const timestamp = Date.parse(record?.created_at || '');
+      if (!Number.isFinite(timestamp)) return;
+      const date = new Date(timestamp);
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      const monthKey = `${year}-${month}`;
+      const dateKey = `${monthKey}-${day}`;
+      years.add(year);
+      latestTimestamp = latestTimestamp === null ? timestamp : Math.max(latestTimestamp, timestamp);
+
+      const daily = dailyByDate.get(dateKey) || emptyCounts();
+      const monthly = monthlyByMonth.get(monthKey) || emptyCounts();
+      daily[seriesKey] += 1;
+      monthly[seriesKey] += 1;
+      if (shareSeriesKey) {
+        daily[shareSeriesKey] += 1;
+        monthly[shareSeriesKey] += 1;
+      }
+      dailyByDate.set(dateKey, daily);
+      monthlyByMonth.set(monthKey, monthly);
+    };
+
+    (Array.isArray(likesData) ? likesData : []).forEach((record) => addRecord(record, 'likes'));
+    (Array.isArray(allComments) ? allComments : []).forEach((record) => addRecord(record, 'comments'));
+    (Array.isArray(sharesData) ? sharesData : []).forEach((record) => {
+      const shareSeriesKey = getShareContentCategory(record);
+      if (shareSeriesKey) addRecord(record, 'shares', shareSeriesKey);
+      else {
+        unclassifiedShareCount += 1;
+        addRecord(record, 'unclassifiedShares');
+      }
+    });
+
+    return {
+      dailyByDate: Object.fromEntries(dailyByDate),
+      monthlyByMonth: Object.fromEntries(monthlyByMonth),
+      yearOptions: [...years].sort((a, b) => b - a),
+      unclassifiedShareCount,
+      latestTimestamp
+    };
+  }, [likesData, sharesData, allComments]);
+
+  const sharedPeriodYearOptions = [...new Set([
+    ...dashboardStats.trafficYearOptions,
+    ...engagementStats.yearOptions
+  ])].sort((a, b) => b - a);
+  const latestDashboardActivity = Math.max(
+    dashboardStats.latestTrafficTimestamp ?? Number.NEGATIVE_INFINITY,
+    engagementStats.latestTimestamp ?? Number.NEGATIVE_INFINITY
+  );
+  const sharedPeriodDefaultDate = Number.isFinite(latestDashboardActivity)
+    ? new Date(latestDashboardActivity)
+    : new Date();
+  const selectedTrafficYear = sharedPeriodYearOptions.includes(Number(trafficChartYear))
     ? Number(trafficChartYear)
-    : dashboardStats.defaultTrafficYear;
+    : sharedPeriodDefaultDate.getFullYear();
   const selectedTrafficMonth = Number.isInteger(Number(trafficChartMonth))
     && Number(trafficChartMonth) >= 1
     && Number(trafficChartMonth) <= 12
     ? Number(trafficChartMonth)
-    : dashboardStats.defaultTrafficMonth;
+    : sharedPeriodDefaultDate.getMonth() + 1;
   const selectedTrafficMonthDate = new Date(selectedTrafficYear, selectedTrafficMonth - 1, 1);
   const selectedTrafficMonthKey = `${selectedTrafficYear}-${String(selectedTrafficMonth).padStart(2, '0')}`;
   const selectedTrafficMonthLabel = selectedTrafficMonthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
@@ -6819,6 +7032,27 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       label: monthDate.toLocaleDateString(undefined, { month: 'short' }),
       tooltipLabel: monthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
       ...traffic
+    };
+  });
+  const dailyEngagementChartData = Array.from({ length: selectedTrafficDays }, (_, index) => {
+    const day = index + 1;
+    const key = `${selectedTrafficMonthKey}-${String(day).padStart(2, '0')}`;
+    return {
+      key,
+      label: String(day),
+      tooltipLabel: new Date(selectedTrafficYear, selectedTrafficMonth - 1, day)
+        .toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }),
+      ...(engagementStats.dailyByDate[key] || Object.fromEntries(ENGAGEMENT_SERIES.map((series) => [series.key, 0])))
+    };
+  });
+  const monthlyEngagementChartData = Array.from({ length: 12 }, (_, index) => {
+    const monthDate = new Date(selectedTrafficYear, index, 1);
+    const key = `${selectedTrafficYear}-${String(index + 1).padStart(2, '0')}`;
+    return {
+      key,
+      label: monthDate.toLocaleDateString(undefined, { month: 'short' }),
+      tooltipLabel: monthDate.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
+      ...(engagementStats.monthlyByMonth[key] || Object.fromEntries(ENGAGEMENT_SERIES.map((series) => [series.key, 0])))
     };
   });
 
@@ -9734,7 +9968,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           onChange={(event) => setTrafficChartYear(event.target.value)}
                           className="min-w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold normal-case tracking-normal text-slate-800 outline-none transition focus:border-green-400 focus:ring-2 focus:ring-green-100"
                         >
-                          {dashboardStats.trafficYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}
+                          {sharedPeriodYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}
                         </select>
                       </label>
                       <label className="grid gap-1 text-[9px] font-black uppercase tracking-wider text-slate-500">
@@ -9766,26 +10000,46 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       data={monthlyTrafficChartData}
                     />
                   </div>
-                </section>
 
-                {/* 4. VISITS BY CONTENT CATEGORY */}
-                <section className="lg:col-span-2 overflow-hidden rounded-[2.5rem] border border-amber-100 bg-white p-5 shadow-xl sm:p-7">
-                  <div className="mb-5">
-                    <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Content Categories</p>
-                    <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Visits by category</h2>
-                    <p className="mt-1 text-xs font-medium text-slate-500">Only visits classified as human are counted for article, gallery, and video pages. Automated, unclassified, and other page visits are excluded.</p>
+                  <div className="my-7 border-t border-slate-200 pt-6">
+                    <div className="mb-4">
+                      <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Content Categories</p>
+                      <h3 className="text-xl font-black italic tracking-tight text-slate-900">Visits by category</h3>
+                      <p className="mt-1 text-xs font-medium text-slate-500">Only visits classified as human are counted for article, gallery, and video pages. Automated, unclassified, and other page visits are excluded.</p>
+                    </div>
+                    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                      <TrafficContentCategoryChart
+                        title={`Category visits by date · ${selectedTrafficMonthLabel}`}
+                        subtitle="Daily human visit counts for the selected month. Hover over a bar for exact counts."
+                        data={dailyCategoryTrafficChartData}
+                      />
+                      <TrafficContentCategoryChart
+                        title={`Category visits by month · ${selectedTrafficYear}`}
+                        subtitle="Monthly human visit counts for the selected year, including months with no recorded visits."
+                        data={monthlyCategoryTrafficChartData}
+                      />
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-                    <TrafficContentCategoryChart
-                      title={`Category visits by date · ${selectedTrafficMonthLabel}`}
-                      subtitle="Daily human visit counts for the selected month. Hover over a bar for exact counts."
-                      data={dailyCategoryTrafficChartData}
-                    />
-                    <TrafficContentCategoryChart
-                      title={`Category visits by month · ${selectedTrafficYear}`}
-                      subtitle="Monthly human visit counts for the selected year, including months with no recorded visits."
-                      data={monthlyCategoryTrafficChartData}
-                    />
+
+                  <div className="my-7 border-t border-slate-200 pt-6">
+                    <div className="mb-4">
+                      <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-emerald-700">Engagement</p>
+                      <h3 className="text-xl font-black italic tracking-tight text-slate-900">Likes, shares &amp; comments</h3>
+                      <p className="mt-1 text-xs font-medium text-slate-500">Three bars per period: Likes, Shares, and Comments. The Shares bar is stacked by Article, Gallery, and Video.</p>
+                      {engagementStats.unclassifiedShareCount > 0 && <p className="mt-1 text-[10px] font-medium text-slate-400">{engagementStats.unclassifiedShareCount.toLocaleString()} shares without a recognizable content type are excluded from the breakdown.</p>}
+                    </div>
+                    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                      <EngagementTrendChart
+                        title={`Interactions by date · ${selectedTrafficMonthLabel}`}
+                        subtitle="Daily likes, content shares, and comments for the selected month. Hover over a bar for exact counts."
+                        data={dailyEngagementChartData}
+                      />
+                      <EngagementTrendChart
+                        title={`Interactions by month · ${selectedTrafficYear}`}
+                        subtitle="Monthly totals for the selected year, including months with no recorded interactions."
+                        data={monthlyEngagementChartData}
+                      />
+                    </div>
                   </div>
                 </section>
 
