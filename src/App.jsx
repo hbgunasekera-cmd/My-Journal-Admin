@@ -6822,17 +6822,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       .sort((a, b) => b.visits - a.visits || a.country.localeCompare(b.country));
 
     const latestMetrics = parsedData.length > 0 ? parsedData[parsedData.length - 1] : null;
-    const metadataCoverage = [
-      ['IP address', 'ip_address'],
-      ['Country', 'country'],
-      ['Region', 'region'],
-      ['City', 'city'],
-      ['Browser user-agent', 'user_agent'],
-      ['Webdriver flag', 'is_webdriver']
-    ].map(([label, field]) => [
-      label,
-      parsedData.filter((visit) => hasVisitMetadataValue(visit[field])).length
-    ]);
     const firstVisitAt = safeAnalytics.reduce((earliest, visit) => {
       const timestamp = Date.parse(visit?.created_at || '');
       return Number.isFinite(timestamp) && (earliest === null || timestamp < earliest) ? timestamp : earliest;
@@ -6951,7 +6940,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       sources: getSortedMetrics(parsedData, 'source'),
       deviceTypes: getSortedMetrics(parsedData, 'type'),
       loyalty: getSortedMetrics(parsedData, 'loyaltyStatus'),
-      metadataCoverage,
       pageHistory: getSortedMetrics(parsedData, 'normalizedPagePath')
         .filter(([path, count]) => count > 0 && path && path !== 'unknown'),
       os: getSortedMetrics(parsedData, 'os'),
@@ -9821,10 +9809,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       title="Source"
                       data={dashboardStats.sources}
                       highlightValue={dashboardStats.latest?.source}
-                    />
-                    <MetricColumn
-                      title="Visitor Metadata"
-                      data={dashboardStats.metadataCoverage}
                     />
                     <MetricColumn
                       title="Visit Loyalty"
