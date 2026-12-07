@@ -1,5 +1,6 @@
 import { requireTrustedMutation } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { sanitizeVideoTitle } from '../shared/videoTitle.js';
 
 async function handler(req, res) {
   // Only allow POST requests
@@ -179,9 +180,7 @@ async function handler(req, res) {
           }
 
           return {
-            title:
-              item?.snippet?.title ||
-              "Untitled Video",
+            title: sanitizeVideoTitle(item?.snippet?.title),
 
             url:
               `https://www.youtube.com/watch?v=${videoId}`,

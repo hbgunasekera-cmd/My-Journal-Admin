@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import QRCodeGenerator from 'qrcode';
 import { generateCleanSlug } from './utils.js';
+import { sanitizeVideoTitle } from '../shared/videoTitle.js';
 import { logClientError } from './errorLogger.js';
 import { createDashboardReportPdf } from './dashboardReportPdf.js';
 
@@ -5785,7 +5786,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           if (!video?.url || seenUrls.has(video.url)) continue;
           seenUrls.add(video.url);
           newVideos.push({
-            title: video.title || 'Untitled Video',
+            title: sanitizeVideoTitle(video.title),
             url: video.url,
             custom_thumbnail_url: video.thumbnail || null,
             is_active: true,
