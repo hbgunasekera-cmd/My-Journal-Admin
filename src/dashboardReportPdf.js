@@ -135,6 +135,116 @@ const buildTrend = (visits, periodType, rangeStart) => {
   return [...groups.values()].sort((a, b) => a.key.localeCompare(b.key));
 };
 
+const getShareCategoryKey = (record = {}) => {
+  const metadata = [
+    record.content_type,
+    record.contentType,
+    record.share_category,
+    record.shared_content_type,
+    record.target_type,
+    record.page_type,
+    record.share_type,
+    record.type,
+    record.page_path,
+    record.url,
+    record.share_url
+  ].filter((value) => typeof value === 'string').join(' ').toLowerCase();
+  if (/\b(video|videos|video clip|clip)\b/.test(metadata)) return 'videoShares';
+  if (/\b(gallery|galleries|photo|photos|image|images)\b/.test(metadata)) return 'galleryShares';
+  if (/\b(article|articles|place|places|story|stories)\b/.test(metadata)) return 'articleShares';
+  return null;
+};
+
+const buildEngagementTrend = (likes, shares, comments, periodType, rangeStart) => {
+  const groups = new Map();
+  let unclassifiedShares = 0;
+  const records = [
+    ...likes.map((record) => ({ record, series: 'likes' })),
+    ...shares.map((record) => ({ record, series: 'shares' })),
+    ...comments.map((record) => ({ record, series: 'comments' }))
+  ].map((entry) => ({ ...entry, date: new Date(entry.record?.created_at || '') }))
+    .filter((entry) => Number.isFinite(entry.date.getTime()));
+  if (!records.length) return { data: [], unclassifiedShares: 0 };
+
+  const firstYear = Math.min(...records.map(({ date }) => date.getFullYear()));
+  const lastYear = Math.max(...records.map(({ date }) => date.getFullYear()));
+  const overallByYear = periodType === 'overall' && lastYear - firstYear >= 3;
+  const getBucket = (date) => {
+    if (periodType === 'daily') {
+      const key = String(date.getHours()).padStart(2, '0');
+      return { key, label: key + ':00' };
+    }
+    if (periodType === 'monthly') {
+      const key = String(date.getDate()).padStart(2, '0');
+      return { key, label: String(date.getDate()) };
+    }
+    if (periodType === 'yearly') {
+      const key = String(date.getMonth()).padStart(2, '0');
+      return { key, label: date.toLocaleDateString('en-US', { month: 'short' }) };
+    }
+    if (overallByYear) {
+      const key = String(date.getFullYear());
+      return { key, label: key };
+    }
+    const key = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0');
+    return { key, label: date.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }) };
+  };
+  const emptyRow = ({ key, label }) => ({ key, label, likes: 0, shares: 0, articleShares: 0, galleryShares: 0, videoShares: 0, comments: 0, total: 0 });
+  records.forEach(({ record, date, series }) => {
+    const bucket = getBucket(date);
+    const row = groups.get(bucket.key) || emptyRow(bucket);
+    if (series === 'shares') {
+      const shareCategory = getShareCategoryKey(record);
+      if (!shareCategory) {
+        unclassifiedShares += 1;
+        return;
+      }
+      row.shares += 1;
+      row[shareCategory] += 1;
+    } else row[series] += 1;
+    row.total = row.likes + row.shares + row.comments;
+    groups.set(bucket.key, row);
+  });
+
+  const ensure = (key, label) => {
+    if (!groups.has(key)) groups.set(key, emptyRow({ key, label }));
+  };
+  if (periodType === 'daily' && rangeStart) {
+    for (let hour = 0; hour < 24; hour += 1) {
+      const key = String(hour).padStart(2, '0');
+      ensure(key, key + ':00');
+    }
+  } else if (periodType === 'monthly' && rangeStart) {
+    const days = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + 1, 0).getDate();
+    for (let day = 1; day <= days; day += 1) {
+      const key = String(day).padStart(2, '0');
+      ensure(key, String(day));
+    }
+  } else if (periodType === 'yearly' && rangeStart) {
+    for (let month = 0; month < 12; month += 1) {
+      const key = String(month).padStart(2, '0');
+      ensure(key, new Date(rangeStart.getFullYear(), month, 1).toLocaleDateString('en-US', { month: 'short' }));
+    }
+  } else if (periodType === 'overall') {
+    if (overallByYear) {
+      for (let year = firstYear; year <= lastYear; year += 1) ensure(String(year), String(year));
+    } else {
+      const timestamps = records.map(({ date }) => date.getTime());
+      const first = new Date(Math.min(...timestamps));
+      const last = new Date(Math.max(...timestamps));
+      const cursor = new Date(first.getFullYear(), first.getMonth(), 1);
+      let steps = 0;
+      while (cursor <= last && steps < 48) {
+        const key = cursor.getFullYear() + '-' + String(cursor.getMonth() + 1).padStart(2, '0');
+        ensure(key, cursor.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }));
+        cursor.setMonth(cursor.getMonth() + 1);
+        steps += 1;
+      }
+    }
+  }
+  return { data: [...groups.values()].sort((a, b) => a.key.localeCompare(b.key)), unclassifiedShares };
+};
+
 export const createDashboardReportPdf = ({
   reportLabel,
   periodType,
@@ -276,6 +386,108 @@ export const createDashboardReportPdf = ({
     });
     return plotTop + chartHeight + 22;
   };
+  const addEngagementChart = (title, data, x, top, width, chartHeight = 145, unclassifiedShares = 0) => {
+    let y = heading(title, x, top, width);
+    if (!data.length) {
+      text(x, y + 5, 'No interaction records for this period.', 8, COLORS.muted);
+      return y + 28;
+    }
+    const series = [
+      { label: 'Likes', color: '#22c55e' },
+      { label: 'Article shares', color: '#1d4ed8' },
+      { label: 'Gallery shares', color: '#3b82f6' },
+      { label: 'Video shares', color: '#60a5fa' },
+      { label: 'Comments', color: '#f97316' }
+    ];
+    let legendX = x;
+    series.forEach((item) => {
+      rect(legendX, y + 1, 7, 7, item.color);
+      text(legendX + 10, y, item.label, 6.7, COLORS.muted);
+      legendX += Math.max(73, item.label.length * 4.2 + 20);
+    });
+    y += 15;
+    const plotLeft = x + 34;
+    const plotTop = y;
+    const plotWidth = width - 39;
+    const maxValue = Math.max(1, ...data.map((row) => Math.max(row.likes, row.shares, row.comments)));
+    const axisMax = Math.max(1, Math.ceil(maxValue / 4) * 4);
+    for (let tick = 0; tick <= 4; tick += 1) {
+      const yLine = plotTop + chartHeight - tick * chartHeight / 4;
+      line(plotLeft, yLine, plotLeft + plotWidth, yLine, tick === 0 ? '#9aaabd' : COLORS.grid, tick === 0 ? 0.8 : 0.45);
+      text(x, yLine - 4, number(axisMax * tick / 4), 7, COLORS.muted);
+    }
+    const slotWidth = plotWidth / data.length;
+    const barWidth = Math.max(1.3, Math.min(8, slotWidth * 0.2));
+    const barGap = 1.5;
+    const groupWidth = barWidth * 3 + barGap * 2;
+    const labelInterval = data.length > 24 ? 5 : data.length > 12 ? 3 : data.length > 8 ? 2 : 1;
+    data.forEach((row, index) => {
+      const center = plotLeft + (index + 0.5) * slotWidth;
+      const startX = center - groupWidth / 2;
+      const addBar = (barIndex, value, color) => {
+        const height = value / axisMax * chartHeight;
+        if (height > 0) rect(startX + barIndex * (barWidth + barGap), plotTop + chartHeight - height, barWidth, Math.max(1, height), color);
+      };
+      addBar(0, row.likes, '#22c55e');
+      const shareX = startX + barWidth + barGap;
+      let stacked = 0;
+      [
+        ['articleShares', '#1d4ed8'],
+        ['galleryShares', '#3b82f6'],
+        ['videoShares', '#60a5fa']
+      ].forEach(([key, color]) => {
+        const value = row[key] || 0;
+        const segmentHeight = value / axisMax * chartHeight;
+        if (segmentHeight > 0) rect(shareX, plotTop + chartHeight - (stacked + value) / axisMax * chartHeight, barWidth, Math.max(1, segmentHeight), color);
+        stacked += value;
+      });
+      addBar(2, row.comments, '#f97316');
+      if (index % labelInterval === 0 || index === data.length - 1) {
+        const label = toAscii(row.label).slice(0, 8);
+        text(center - Math.min(16, label.length * 2), plotTop + chartHeight + 5, label, 7, COLORS.muted);
+      }
+    });
+    const chartBottom = plotTop + chartHeight + 22;
+    if (unclassifiedShares) {
+      text(x, chartBottom, 'Excluded from share bars: ' + number(unclassifiedShares) + ' records without Article, Gallery, or Video type.', 7, COLORS.muted);
+      return chartBottom + 13;
+    }
+    return chartBottom;
+  };
+  const addEngagementIntervalTable = (title, rows, x, top, width) => {
+    let y = heading(title, x, top, width);
+    if (!rows.length) {
+      text(x, y + 3, 'No interaction records for this period.', 8, COLORS.muted);
+      return y + 23;
+    }
+    const columns = [
+      { label: 'Period', key: 'label', width: 55 },
+      { label: 'Likes', key: 'likes', width: 55, color: '#22c55e' },
+      { label: 'Article', key: 'articleShares', width: 67, color: '#1d4ed8' },
+      { label: 'Gallery', key: 'galleryShares', width: 67, color: '#3b82f6' },
+      { label: 'Video', key: 'videoShares', width: 60, color: '#60a5fa' },
+      { label: 'Shares', key: 'shares', width: 65, color: COLORS.blue },
+      { label: 'Comments', key: 'comments', width: 65, color: '#f97316' },
+      { label: 'Total', key: 'total', width: width - 434, color: COLORS.navy, bold: true }
+    ];
+    let columnX = x;
+    columns.forEach((column) => {
+      text(columnX + 2, y, column.label, 6.6, column.color || COLORS.muted, 'F2');
+      columnX += column.width;
+    });
+    y += 13;
+    rows.forEach((row) => {
+      columnX = x;
+      columns.forEach((column) => {
+        const value = column.key === 'label' ? toAscii(row.label).slice(0, 11) : number(row[column.key] || 0);
+        text(columnX + 2, y, value, 7, COLORS.ink, column.bold ? 'F2' : 'F1');
+        columnX += column.width;
+      });
+      line(x, y + 10, x + width, y + 10, '#edf1f6', 0.35);
+      y += 12;
+    });
+    return y + 2;
+  };
   const addIntervalTable = (title, rows, fields, x, top, width) => {
     const y0 = heading(title, x, top, width);
     const half = (width - 14) / 2;
@@ -322,6 +534,7 @@ export const createDashboardReportPdf = ({
   const articleTotal = categoryCounts[0].count;
   const galleryTotal = categoryCounts[1].count;
   const videoTotal = categoryCounts[2].count;
+  const engagementTrend = buildEngagementTrend(locationLikes, locationShares, comments, periodType, rangeStart);
 
   const locationName = (record) => {
     if (String(record.type || '').trim().toLowerCase() === 'video') {
@@ -456,8 +669,14 @@ export const createDashboardReportPdf = ({
   text(MARGIN + 11, definitionY + 8, 'Classification note', 8, COLORS.navy, 'F2');
   drawWrapped('Traffic source and device breakdowns include all records in scope. Geography excludes automated and unclassified records to reduce bot-driven location counts.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
 
-  // Page 5: engagement is aggregated by title/place; no individual personal data is included.
-  y = beginPage('Engagement', 'Counts are grouped by location or video title; ranked lists show up to six leading items');
+  // Page 5: engagement charts and exact interval counts mirror the Dashboard's daily/monthly view.
+  y = beginPage('Likes, shares & comments', 'Likes and comments plus Article, Gallery, and Video share counts');
+  y = addEngagementChart('Engagement by time interval', engagementTrend.data, MARGIN, y, CONTENT_WIDTH, 145, engagementTrend.unclassifiedShares);
+  y += 4;
+  y = addEngagementIntervalTable('Exact values by interval', engagementTrend.data, MARGIN, y, CONTENT_WIDTH);
+
+  // Page 6: engagement is aggregated by title/place; no individual personal data is included.
+  y = beginPage('Engagement details', 'Counts are grouped by location or video title; ranked lists show up to six leading items');
   const twoCol = (CONTENT_WIDTH - 22) / 2;
   const rowHeight = 186;
   addRankList('Location likes', locationLikeRanks, MARGIN, y, twoCol, { limit: 6, color: COLORS.rose });
@@ -470,7 +689,7 @@ export const createDashboardReportPdf = ({
   text(MARGIN + 11, engagementNoteY + 8, 'Engagement total: ' + number(interactionTotal), 9, COLORS.navy, 'F2');
   drawWrapped('Location share counts group by location name; video clip shares are included under their saved video title when available. The report does not include IP addresses, emails, or raw share records.', MARGIN + 11, engagementNoteY + 25, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 2);
 
-  // Page 6: operational queue is summarized by place and category, not raw comments.
+  // Page 7: operational queue is summarized by place and category, not raw comments.
   y = beginPage('Audience and pending activity', 'A compact operational snapshot for the selected period');
   const pendingCards = [
     ['Subscribers', subscribers.length, COLORS.blue],
