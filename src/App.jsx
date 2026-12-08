@@ -3249,7 +3249,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         destination = `https://bsky.app/intent/compose?text=${encodedCaption}`;
         break;
       case 'facebook':
-        destination = 'https://web.facebook.com/profile.php?id=61571059524746';
+        destination = 'https://web.facebook.com/media/set/?set=a.122181648218701984&type=3';
         break;
       case 'pinterest':
         destination = `https://www.pinterest.com/pin-creation-tool/?url=${encodeURIComponent(galleryUrl)}&description=${encodedCaption}`;
@@ -11611,7 +11611,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     Open Maps
                   </a>
                   <a
-                    href="https://www.youtube.com/@myjournalview"
+                    href="https://www.youtube.com/@myjournalview/posts"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-red-700 hover:border-red-300 hover:bg-red-100"
@@ -11620,7 +11620,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     YouTube Posting
                   </a>
                   <a
-                    href="https://www.pinterest.com/myjournalview"
+                    href="https://www.pinterest.com/pin-creation-tool/"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 hover:border-rose-300 hover:bg-rose-100"
