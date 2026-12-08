@@ -8850,7 +8850,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           >
                             <Icon name={mapsPhotoComplete ? 'check-circle' : 'map-pin'} className="h-3.5 w-3.5" />
                             <span className="text-[8px] font-black uppercase tracking-wide">
-                              {mapsPhotoComplete ? 'Maps Photos Downloaded' : 'Bulk Photo Download'}
+                              {mapsPhotoComplete ? 'Bulk Photos Downloaded' : 'Bulk Photo Download'}
                             </span>
                           </button>
                         </div>
