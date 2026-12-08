@@ -11619,15 +11619,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <Icon name="youtube" className="h-3.5 w-3.5" />
                     YouTube Posting
                   </a>
-                  <a
-                    href="https://www.pinterest.com/pin-creation-tool/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 hover:border-rose-300 hover:bg-rose-100"
-                  >
-                    <Icon name="heart" className="h-3.5 w-3.5" />
-                    Pinterest Pin
-                  </a>
                   <button
                     type="button"
                     onClick={() => void openMapsPhotoPatreonQuip(mapsPhotoContributionPlace)}
