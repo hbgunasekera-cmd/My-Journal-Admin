@@ -71,6 +71,7 @@ import {
   CloudFog,
   CloudLightning,
   CloudRain,
+  Copy,
   Download,
   FileText,
   FileX,
@@ -282,6 +283,7 @@ const QR_SOCIAL_PLATFORMS = [
   { id: 'threads', label: 'Threads', icon: 'threads', color: 'hover:border-slate-400 hover:bg-slate-100' },
   { id: 'mastodon', label: 'Mastodon', icon: 'share-2', color: 'hover:border-indigo-300 hover:bg-indigo-50' },
   { id: 'bluesky', label: 'Bluesky', icon: 'share-2', color: 'hover:border-sky-300 hover:bg-sky-50' },
+  { id: 'facebook', label: 'Facebook Post', icon: 'share-2', color: 'hover:border-blue-300 hover:bg-blue-50' },
   { id: 'pinterest', label: 'Pinterest', icon: 'heart', color: 'hover:border-rose-300 hover:bg-rose-50' },
   { id: 'youtube', label: 'YouTube Post', icon: 'youtube', color: 'hover:border-red-300 hover:bg-red-50' },
   { id: 'twitter', label: 'Twitter / X', icon: 'twitter', color: 'hover:border-sky-300 hover:bg-sky-50' }
@@ -825,6 +827,7 @@ const Icon = React.memo(({ name, className = "w-4 h-4" }) => {
     'cloud-fog': CloudFog,
     'cloud-lightning': CloudLightning,
     'cloud-rain': CloudRain,
+    'copy': Copy,
     'download': Download,
     'file-text': FileText,
     'file-x': FileX,
@@ -3189,6 +3192,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       mastodon: 500,
       bluesky: 300,
       pinterest: 500,
+      facebook: 60000,
       youtube: 500,
       twitter: 280
     };
@@ -3243,6 +3247,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
         break;
       case 'bluesky':
         destination = `https://bsky.app/intent/compose?text=${encodedCaption}`;
+        break;
+      case 'facebook':
+        destination = 'https://web.facebook.com/profile.php?id=61571059524746';
         break;
       case 'pinterest':
         destination = `https://www.pinterest.com/pin-creation-tool/?url=${encodeURIComponent(galleryUrl)}&description=${encodedCaption}`;
@@ -3318,6 +3325,48 @@ const REFRESH_INTERVAL_SECONDS = 600;
         context: { task: 'location-qr-sharing', action: 'copy-caption', platform, location_id: String(place.id || ''), place_name: placeName }
       });
       triggerToast(`${platform} opened. Attach ${qrSharePayload.filename} and copy the caption from this window.`);
+    }
+  };
+
+  const copyQrDescription = async () => {
+    if (!qrSharePayload?.description) return;
+    const description = qrSharePayload.description;
+    const copyWithDocumentCommand = () => {
+      const textarea = document.createElement('textarea');
+      textarea.value = description;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      textarea.remove();
+      if (!copied) throw new Error('Clipboard write was blocked.');
+    };
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(description);
+        } catch {
+          copyWithDocumentCommand();
+        }
+      } else {
+        copyWithDocumentCommand();
+      }
+      triggerToast('Location description copied.');
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Location QR sharing',
+        source: '/qr-code-sharing',
+        context: {
+          task: 'location-qr-sharing',
+          action: 'copy-description',
+          location_id: String(qrSharePayload.place?.id || ''),
+          place_name: String(qrSharePayload.place?.place_name || '')
+        }
+      });
+      triggerToast('Could not copy the location description.');
     }
   };
 
@@ -8801,7 +8850,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           >
                             <Icon name={mapsPhotoComplete ? 'check-circle' : 'map-pin'} className="h-3.5 w-3.5" />
                             <span className="text-[8px] font-black uppercase tracking-wide">
-                              {mapsPhotoComplete ? 'Maps Photos Downloaded' : 'My Journal · Google Maps Photos'}
+                              {mapsPhotoComplete ? 'Maps Photos Downloaded' : 'Bulk Photo Download'}
                             </span>
                           </button>
                         </div>
@@ -11561,6 +11610,24 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <Icon name="map-pin" className="h-3.5 w-3.5" />
                     Open Maps
                   </a>
+                  <a
+                    href="https://www.youtube.com/@myjournalview"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-red-700 hover:border-red-300 hover:bg-red-100"
+                  >
+                    <Icon name="youtube" className="h-3.5 w-3.5" />
+                    YouTube Posting
+                  </a>
+                  <a
+                    href="https://www.pinterest.com/myjournalview"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 hover:border-rose-300 hover:bg-rose-100"
+                  >
+                    <Icon name="heart" className="h-3.5 w-3.5" />
+                    Pinterest Pin
+                  </a>
                   <button
                     type="button"
                     onClick={() => void openMapsPhotoPatreonQuip(mapsPhotoContributionPlace)}
@@ -11679,6 +11746,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   Scan the QR code to open this location’s photo gallery.
                 </p>
                 <p className="mt-2 break-all text-[10px] font-semibold text-emerald-700">{qrSharePayload.galleryUrl}</p>
+                <button
+                  type="button"
+                  onClick={() => void copyQrDescription()}
+                  className="mt-3 inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[9px] font-black uppercase tracking-wide text-emerald-800 hover:bg-emerald-100"
+                >
+                  <Icon name="copy" className="h-3.5 w-3.5" />
+                  Copy description
+                </button>
               </div>
 
               <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
