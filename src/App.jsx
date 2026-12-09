@@ -311,6 +311,7 @@ const TRAFFIC_BOT_RULES = [
 // Require a specific browser or recognizable in-app browser token. Mozilla/5.0
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
 const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
+const TRAFFIC_HOSTING_ORG_PATTERN = /\b(amazon web services|amazon data services|aws|microsoft azure|google cloud|digitalocean|hetzner|ovh(?:cloud)?|vultr|linode|oracle cloud|alibaba cloud|tencent cloud|leaseweb|contabo|scaleway|m247|choopa|equinix metal|ibm cloud)\b/i;
 
 const TRAFFIC_CONTENT_CATEGORY_SERIES = [
   { key: 'article', label: 'Article', color: '#eab308' },
@@ -380,12 +381,100 @@ const readTrafficFlag = (value) => {
   return null;
 };
 
-const parseUATrafficSource = (v = {}) => {
+const getTrafficNetworkSignals = (visit = {}) => {
+  const explicitHostingFlag = [
+    visit.is_datacenter,
+    visit.is_data_center,
+    visit.is_hosting,
+    visit.is_hosting_provider
+  ].some((value) => readTrafficFlag(value) === true);
+  const asnDetails = visit.asn && typeof visit.asn === 'object' ? visit.asn : {};
+  const networkType = String(
+    visit.network_type || visit.ip_type || visit.connection_type || visit.asn_type || asnDetails.type || ''
+  ).toLowerCase();
+  const hostingType = /\b(hosting|datacenter|data center|cloud provider|server network)\b/.test(networkType);
+  const organization = [
+    visit.asn_org,
+    visit.asn_organization,
+    visit.asn_organization_name,
+    visit.asn_name,
+    visit.asn_domain,
+    visit.autonomous_system_organization,
+    visit.organization,
+    visit.org,
+    visit.isp,
+    visit.hosting_provider,
+    visit.network_name,
+    typeof visit.asn === 'string' ? visit.asn : '',
+    asnDetails.name,
+    asnDetails.organization,
+    asnDetails.domain
+  ].filter((value) => typeof value === 'string').join(' ');
+
+  // Geo labels such as city/country are deliberately not network evidence:
+  // cloud infrastructure can be located there, but that alone proves nothing.
+  return {
+    isHostingNetwork: explicitHostingFlag || hostingType || TRAFFIC_HOSTING_ORG_PATTERN.test(organization)
+  };
+};
+
+const getTrafficSessionAutomationSignals = (visits = []) => {
+  const automatedVisits = new WeakSet();
+  const groupedVisits = new Map();
+  (Array.isArray(visits) ? visits : []).forEach((visit) => {
+    const timestamp = Date.parse(visit?.created_at || '');
+    if (!Number.isFinite(timestamp) || !visit || typeof visit !== 'object') return;
+    const sessionId = String(visit.session_id || '').trim();
+    const ipAddress = String(visit.ip_address || '').trim();
+    const userAgent = String(visit.user_agent || '').trim().toLowerCase();
+    const identity = sessionId
+      ? `session:${sessionId}`
+      : ipAddress && userAgent
+        ? `network:${ipAddress}\u0000${userAgent}`
+        : '';
+    if (!identity) return;
+    if (!groupedVisits.has(identity)) groupedVisits.set(identity, []);
+    groupedVisits.get(identity).push({ visit, timestamp });
+  });
+
+  // A high request rate is a strong automation clue, not proof by itself.
+  // Keep the threshold conservative to avoid labeling normal multi-page visits.
+  const minimumVisitsPerMinute = 24;
+  groupedVisits.forEach((events) => {
+    events.sort((a, b) => a.timestamp - b.timestamp);
+    const rangeDelta = new Int32Array(events.length + 1);
+    let windowStart = 0;
+    for (let index = 0; index < events.length; index += 1) {
+      while (events[index].timestamp - events[windowStart].timestamp > 60_000) windowStart += 1;
+      if (index - windowStart + 1 >= minimumVisitsPerMinute) {
+        rangeDelta[windowStart] += 1;
+        rangeDelta[index + 1] -= 1;
+      }
+    }
+    let activeAutomatedRange = 0;
+    events.forEach(({ visit }, index) => {
+      activeAutomatedRange += rangeDelta[index];
+      if (activeAutomatedRange > 0) automatedVisits.add(visit);
+    });
+  });
+
+  return automatedVisits;
+};
+
+const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const rawUA = typeof v.user_agent === 'string' ? v.user_agent : '';
   const lowerUA = rawUA.toLowerCase();
   const referrer = String(v.referrer || '').toLowerCase();
   const rawPath = String(v.page_path || 'Unknown').toLowerCase();
-  const utmSource = String(v.utm_source || v.source || '').toLowerCase();
+  let queryUtmSource = '';
+  try {
+    const queryString = rawPath.includes('?') ? rawPath.split('?').slice(1).join('?').split('#')[0] : '';
+    queryUtmSource = new URLSearchParams(queryString).get('utm_source') || '';
+  } catch {
+    // Keep attribution available from the stored utm_source/source columns.
+  }
+  const utmSource = String(v.utm_source || queryUtmSource || v.source || '').trim().toLowerCase();
+  const normalizedUtmSource = utmSource.replace(/[\s-]+/g, '_');
   const utmMedium = String(v.utm_medium || v.medium || '').toLowerCase();
   const subscriberToken = v.subscriber_email || v.sub_id || '';
   const detectedBotSource = TRAFFIC_BOT_RULES.find((rule) =>
@@ -397,20 +486,24 @@ const parseUATrafficSource = (v = {}) => {
     || readTrafficFlag(v.is_automated) === true
     || readTrafficFlag(v.is_crawler) === true
     || /\b(bot|crawler|spider|automated|headless|monitoring|scanner)\b/i.test(String(v.traffic_type || v.visitor_type || ''));
+  const highRequestRate = behaviorSignals.highRequestRate === true;
+  const { isHostingNetwork } = getTrafficNetworkSignals(v);
   const isBot = Boolean(detectedBotSource)
     || webdriverSignal
-    || declaredAutomation;
+    || declaredAutomation
+    || highRequestRate;
   const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   // The client logger writes this boolean for every page visit. A missing
   // value is not proof of a human visit, so leave legacy/incomplete rows
-  // unclassified unless the stored signal explicitly says false.
-  const isHuman = !isBot && webdriverFlag === false && recognizedBrowser;
+  // unclassified unless the stored signal explicitly says false. Hosting ASN
+  // metadata also prevents an automatic human label; location names never do.
+  const isHuman = !isBot && !isHostingNetwork && webdriverFlag === false && recognizedBrowser;
 
   let source;
-  if (isBot) {
-    source = detectedBotSource || (webdriverSignal ? 'Automated Browser' : 'Automated Traffic');
-  } else if (!isHuman) {
-    source = 'Unclassified';
+  if (normalizedUtmSource === 'scan_qr_random') {
+    source = 'QR Scan - Random';
+  } else if (isBot) {
+    source = detectedBotSource || (webdriverSignal ? 'Automated Browser' : highRequestRate ? 'High-Rate Session' : 'Automated Traffic');
   } else if (
     utmSource.includes('newsletter') ||
     utmSource.includes('email') ||
@@ -448,7 +541,20 @@ const parseUATrafficSource = (v = {}) => {
   }
 
   const classification = isBot ? 'Automated' : isHuman ? 'Human' : 'Unclassified';
-  return { source, isBot, isHuman, classification };
+  const classificationEvidence = isBot
+    ? detectedBotSource
+      ? `Verified crawler or automation user-agent: ${detectedBotSource}.`
+      : webdriverSignal
+        ? 'The browser reported webdriver automation.'
+        : highRequestRate
+          ? 'This session recorded at least 24 visits within one minute.'
+          : 'A stored automation flag identified this visit as automated.'
+    : isHostingNetwork
+      ? 'The ASN or network metadata identifies a hosting/cloud provider; this alone does not prove a bot.'
+      : isHuman
+        ? 'Recognized browser, webdriver=false, and no recorded hosting or high-rate signal.'
+        : 'There is not enough browser or automation metadata to confidently classify this visit.';
+  return { source, isBot, isHuman, classification, isHostingNetwork, classificationEvidence };
 };
 
 const hasVisitMetadataValue = (value) => {
@@ -673,7 +779,7 @@ const createLocationQrJpeg = async (place, destinationUrl, locationDescription =
   return jpeg;
 };
 
-const getErrorLogTrafficSource = (log = {}, analyticsVisits = []) => {
+const getErrorLogTrafficSource = (log = {}, analyticsVisits = [], automatedSessionSignals = null) => {
   const context = log.context && typeof log.context === 'object' && !Array.isArray(log.context)
     ? log.context
     : {};
@@ -709,7 +815,9 @@ const getErrorLogTrafficSource = (log = {}, analyticsVisits = []) => {
     utm_medium: context.utm_medium || closestVisit?.utm_medium || '',
     is_webdriver: log.is_webdriver === true || context.is_webdriver === true || closestVisit?.is_webdriver === true
   };
-  const traffic = parseUATrafficSource(trafficRecord);
+  const traffic = parseUATrafficSource(trafficRecord, {
+    highRequestRate: Boolean(closestVisit && automatedSessionSignals?.has(closestVisit))
+  });
 
   if (traffic.isBot) {
     const source = traffic.source === 'Direct' ? 'Automated Crawler' : traffic.source;
@@ -732,7 +840,7 @@ const getErrorLogTrafficSource = (log = {}, analyticsVisits = []) => {
     return {
       label: 'Unclassified Source',
       className: 'bg-slate-100 text-slate-700',
-      detail: 'Traffic source cannot be confidently classified because it has no recognized browser or automation signal.'
+      detail: traffic.classificationEvidence
     };
   }
 
@@ -744,8 +852,8 @@ const getErrorLogTrafficSource = (log = {}, analyticsVisits = []) => {
   };
 };
 
-const ErrorLogTrafficBadge = ({ log, analyticsVisits }) => {
-  const trafficSource = getErrorLogTrafficSource(log, analyticsVisits);
+const ErrorLogTrafficBadge = ({ log, analyticsVisits, automatedSessionSignals }) => {
+  const trafficSource = getErrorLogTrafficSource(log, analyticsVisits, automatedSessionSignals);
   return (
     <span
       title={trafficSource.detail}
@@ -1835,6 +1943,10 @@ function App() {
   const [expandedVideoLike, setExpandedVideoLike] = useState(null);
   const [expandedVideoShare, setExpandedVideoShare] = useState(null);
   const [weatherData, setWeatherData] = useState({});
+  const trafficSessionAutomationSignals = React.useMemo(
+    () => getTrafficSessionAutomationSignals(analyticsData),
+    [analyticsData]
+  );
 
   // --- UI, Search & Filter States ---
   const [activeTab, setActiveTab] = useState('places');
@@ -6745,7 +6857,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification
-      } = parseUATrafficSource(v);
+      } = parseUATrafficSource(v, { highRequestRate: trafficSessionAutomationSignals.has(v) });
 
       // 5. Device and OS Resolution
       let type = 'Desktop';
@@ -6984,7 +7096,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       videoLikesSummary: aggregateVideoData(safeVideoLikes),
       videoSharesSummary: aggregateVideoData(safeVideoShares)
     };
-  }, [analyticsData, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
+  }, [analyticsData, trafficSessionAutomationSignals, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
 
   const engagementStats = React.useMemo(() => {
     const dailyByDate = new Map();
@@ -7186,7 +7298,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       });
 
       const visits = filterByPeriod(analyticsData).map((visit) => {
-        const traffic = parseUATrafficSource(visit);
+        const traffic = parseUATrafficSource(visit, { highRequestRate: trafficSessionAutomationSignals.has(visit) });
         const ua = String(visit.user_agent || '').toLowerCase();
         let device = 'Desktop';
         if (/tablet|ipad/.test(ua)) device = 'Tablet';
@@ -9875,6 +9987,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               className="flex justify-between items-center text-[10px] font-bold"
                             >
                               <span
+                                title={type === 'Human'
+                                  ? 'Recognized browser, webdriver=false, and no recorded hosting ASN or high-rate session signal.'
+                                  : type === 'Automated'
+                                    ? 'Known crawler/automation evidence or a session rate of at least 24 visits per minute.'
+                                    : 'Includes incomplete browser evidence and identified hosting/cloud networks. A cloud location alone is not treated as proof of a bot.'}
                                 className={
                                   type === 'Human' ? 'text-emerald-400' : type === 'Unclassified' ? 'text-slate-300' : 'text-rose-400'
                                 }
@@ -10836,7 +10953,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         <span className={`rounded-full px-2.5 py-1 text-[9px] font-black uppercase tracking-wide ${log.reporter === 'Client' ? 'bg-cyan-100 text-cyan-800' : 'bg-indigo-100 text-indigo-800'}`}>
                           {log.reporter || 'Admin'}
                         </span>
-                        <ErrorLogTrafficBadge log={log} analyticsVisits={analyticsData} />
+                        <ErrorLogTrafficBadge
+                          log={log}
+                          analyticsVisits={analyticsData}
+                          automatedSessionSignals={trafficSessionAutomationSignals}
+                        />
                         {log.error_code && (
                           <span className="rounded-full bg-amber-50 px-2.5 py-1 text-[9px] font-black text-amber-800">
                             Code {log.error_code}
