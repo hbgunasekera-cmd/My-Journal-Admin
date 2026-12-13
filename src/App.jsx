@@ -57,6 +57,23 @@ const removeRoutingControlSafely = (map, control) => {
   if (attachedMap) attachedMap.removeControl(control);
 };
 
+const getColomboDateKey = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}-${values.month}-${values.day}`;
+};
+
+const getColomboDayStart = (date = new Date()) => new Date(`${getColomboDateKey(date)}T00:00:00+05:30`);
+
+const getNextColomboDayStart = (date = new Date()) => new Date(getColomboDayStart(date).getTime() + 24 * 60 * 60 * 1000);
+
+const GOOGLE_PHOTO_TRANSFER_DELAY_MS = 10_000;
+
 // --- Drag and Drop Engine ---
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
 
@@ -2004,6 +2021,8 @@ function App() {
   const photoAlbumCreationInProgressRef = useRef(false);
   const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
   const photoTransferInProgressRef = useRef(false);
+  const autoPhotoAlbumSyncDayRef = useRef(null);
+  const [photoAlbumSyncDayKey, setPhotoAlbumSyncDayKey] = useState(() => getColomboDateKey());
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
   const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
@@ -2945,9 +2964,55 @@ const REFRESH_INTERVAL_SECONDS = 600;
       : photo?.url || photo?.photo_url || photo?.download_url || photo?.share_url || photo?.src || ''
   );
 
+  const normalizeGooglePhotoImageUrl = (value) => {
+    const candidate = String(value || '').trim().replace(/&amp;/gi, '&').replace(/[),.;]+$/, '');
+    if (!candidate) return '';
+
+    try {
+      const parsed = new URL(candidate.startsWith('//') ? `https:${candidate}` : candidate);
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname === 'photos.fife.usercontent.google.com') {
+        // Convert Google Photos' temporary/session image host to the public
+        // image CDN host used by the client app and the backup importer.
+        parsed.hostname = 'lh3.googleusercontent.com';
+      } else if (hostname !== 'googleusercontent.com' && !hostname.endsWith('.googleusercontent.com')) {
+        return '';
+      }
+      if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+      parsed.protocol = 'https:';
+      parsed.hash = '';
+      return parsed.href;
+    } catch {
+      return '';
+    }
+  };
+
   const parsePhotoAlbumUrls = (value) => {
-    const matches = String(value || '').match(/https?:\/\/[^\s"'<>;,]+/gi) || [];
-    return [...new Set(matches.map((url) => url.replace(/[)\].]+$/, '').trim()).filter(Boolean))];
+    const source = String(value || '').trim();
+    if (!source) return [];
+
+    const candidates = [];
+    if (typeof DOMParser !== 'undefined' && /<\s*(?:object|img|source)\b/i.test(source)) {
+      const document = new DOMParser().parseFromString(source, 'text/html');
+      document.querySelectorAll('object[data], img[src], img[data-src], source[src], source[data-src]').forEach((element) => {
+        ['data', 'src', 'data-src'].forEach((attribute) => {
+          const url = element.getAttribute(attribute);
+          if (url) candidates.push(url);
+        });
+      });
+    }
+
+    // Also accept plain URL lists and extract embedded URLs as a fallback.
+    // The host allowlist below filters out script, album, and unrelated links.
+    candidates.push(...(source.match(/https?:\/\/[^\s"'<>]+/gi) || []));
+    const uniquePhotos = new Map();
+    candidates.forEach((candidate) => {
+      const imageUrl = normalizeGooglePhotoImageUrl(candidate);
+      if (!imageUrl) return;
+      const identity = normalizePhotoUrlKey(imageUrl) || imageUrl;
+      if (!uniquePhotos.has(identity)) uniquePhotos.set(identity, imageUrl);
+    });
+    return [...uniquePhotos.values()];
   };
 
   const normalizePhotoUrlKey = (value) => {
@@ -2986,6 +3051,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
       };
     });
     return getUniquePhotoAssets(candidates);
+  };
+
+  const isSupabasePhotoAlbumComplete = (place) => {
+    const sourcePhotos = getLocationPhotoAssets(place);
+    const supabasePhotoUrls = Array.isArray(place?.supabase_album_photos) ? place.supabase_album_photos : [];
+    return sourcePhotos.length > 0
+      && supabasePhotoUrls.length === sourcePhotos.length
+      && supabasePhotoUrls.every((url) => /^https?:\/\//i.test(String(url || '')));
   };
 
   const getMapsPhotoAssets = (place) => {
@@ -3127,24 +3200,94 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
-  const transferGooglePhotosToSupabase = async (requestedPlaces = places) => {
+  const transferGooglePhotosToSupabase = async (requestedPlaces = places, { automatic = false } = {}) => {
     const operation = 'Google Photos backup to Supabase';
     const bucketName = 'Photo Albums';
     if (photoTransferInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
 
-    const targets = requestedPlaces
+    const candidates = requestedPlaces
       .filter((place) => place?.id && String(place?.place_name || '').trim())
       .map((place) => ({ place, photos: getLocationPhotoAssets(place) }))
-      .filter(({ photos }) => photos.length > 0);
-    if (!targets.length) {
-      triggerToast('No Google Photos links are saved in the album_photos column.');
+      .filter(({ place, photos }) => photos.length > 0 && !isSupabasePhotoAlbumComplete(place));
+    if (!candidates.length) {
+      if (!automatic) {
+        triggerToast(requestedPlaces.some((place) => isSupabasePhotoAlbumComplete(place))
+          ? 'This location’s Supabase album is already in sync.'
+          : 'No pending Google Photos albums are available to sync.');
+      }
       return;
     }
 
+    const dayStart = getColomboDayStart();
+    const attemptedToday = places.find((place) => {
+      const attemptedAt = Date.parse(place?.supabase_album_sync_attempted_at || '');
+      return Number.isFinite(attemptedAt) && attemptedAt >= dayStart.getTime();
+    });
+    if (attemptedToday) {
+      if (!automatic) {
+        const attemptedName = attemptedToday.place_name || 'an album';
+        triggerToast(`Daily limit reached: ${attemptedName} already used today’s sync. Tomorrow, Admin resumes an unfinished album first.`);
+      }
+      return;
+    }
+
+    candidates.sort((left, right) => {
+      const leftAttempt = Date.parse(left.place?.supabase_album_sync_attempted_at || '');
+      const rightAttempt = Date.parse(right.place?.supabase_album_sync_attempted_at || '');
+      const leftHasAttempt = Number.isFinite(leftAttempt);
+      const rightHasAttempt = Number.isFinite(rightAttempt);
+      // Resume an interrupted album before starting a fresh one. The upload
+      // paths are deterministic, so files already copied are safely skipped.
+      if (leftHasAttempt !== rightHasAttempt) return leftHasAttempt ? -1 : 1;
+      return (Number.isFinite(leftAttempt) ? leftAttempt : 0) - (Number.isFinite(rightAttempt) ? rightAttempt : 0);
+    });
+    const selectedTarget = candidates[0];
+
     photoTransferInProgressRef.current = true;
     setPhotoTransferInProgress(true);
-    startBulkGenerationProgress(operation, targets.length);
-    if (requestedPlaces.length === 1) setBulkGenerationLogDialogOpen(true);
+    const attemptedAt = new Date().toISOString();
+    try {
+      const { data: claimedLocation, error: claimError } = await supabaseClient
+        .from('travel_bucket_list')
+        .update({ supabase_album_sync_attempted_at: attemptedAt })
+        .eq('id', selectedTarget.place.id)
+        .select('id')
+        .maybeSingle();
+      if (claimError) throw claimError;
+      if (!claimedLocation) throw new Error('Could not reserve today’s single-album sync in the database. Apply the photo album sync migration, then try again.');
+    } catch (error) {
+      if (String(error?.code || '') === '23505') {
+        triggerToast('Today’s album sync was already reserved in another tab or session. An unfinished album resumes tomorrow.');
+      } else {
+        logClientError(error, {
+          errorType: 'Photo album daily sync schedule',
+          source: '/rest/v1/travel_bucket_list',
+          context: {
+            task: 'google-photos-backup',
+            action: 'reserve-daily-album-sync',
+            location_id: String(selectedTarget.place.id),
+            place_name: String(selectedTarget.place.place_name || ''),
+            column: 'supabase_album_sync_attempted_at'
+          }
+        });
+        triggerToast(`Could not reserve today’s album sync: ${error?.message || error}`);
+      }
+      photoTransferInProgressRef.current = false;
+      setPhotoTransferInProgress(false);
+      return;
+    }
+
+    const targets = [{
+      ...selectedTarget,
+      place: { ...selectedTarget.place, supabase_album_sync_attempted_at: attemptedAt }
+    }];
+    setPlaces((current) => current.map((place) => (
+      String(place.id) === String(selectedTarget.place.id)
+        ? { ...place, supabase_album_sync_attempted_at: attemptedAt }
+        : place
+    )));
+    startBulkGenerationProgress(operation, 1);
+    setBulkGenerationLogDialogOpen(true);
 
     const folderNames = getSupabasePhotoAlbumFolders(places);
     const totalPhotos = targets.reduce((total, target) => total + target.photos.length, 0);
@@ -3176,6 +3319,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
       while (nextIndex < targets.length && !stopReason) {
         const { place, photos } = targets[nextIndex++];
         const placeId = String(place.id);
+        const savedPhotoCheckpoints = Array.isArray(place.supabase_album_photos)
+          ? place.supabase_album_photos
+          : [];
         const { folder, label } = folderNames.get(placeId) || {
           folder: `location-${placeId.slice(0, 8).toLowerCase()}`,
           label: String(place.place_name || placeId)
@@ -3185,6 +3331,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         let locationExisting = 0;
         let currentPhotoNumber = null;
         const locationSupabasePhotoUrls = [];
+        let stopLocationAfterPhotoError = false;
 
         try {
           updateBulkGenerationProgress({ currentLabel: `${label} · preparing album` });
@@ -3203,6 +3350,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
             updateBulkGenerationProgress({
               currentLabel: `${label} · photo ${currentPhotoNumber}/${photos.length} · ${completed + failed + skipped + 1}/${targets.length} locations`
             });
+
+            const savedCheckpointUrl = savedPhotoCheckpoints[photoIndex];
+            if (typeof savedCheckpointUrl === 'string' && /^https?:\/\//i.test(savedCheckpointUrl)) {
+              // Checkpoints are saved in source order. Skip already-copied
+              // images without making another request to Google Photos.
+              locationSupabasePhotoUrls.push(savedCheckpointUrl);
+              locationExisting += 1;
+              continue;
+            }
 
             try {
               const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(photo.url)}`);
@@ -3242,19 +3398,42 @@ const REFRESH_INTERVAL_SECONDS = 600;
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
               if (!publicUrlData?.publicUrl) throw new Error(`Could not create a public URL for ${filename}.`);
               locationSupabasePhotoUrls.push(publicUrlData.publicUrl);
+
+              // Checkpoint each copied image so closing Admin mid-album still
+              // leaves enough state to resume this album on the next day.
+              const { error: checkpointError } = await supabaseClient
+                .from('travel_bucket_list')
+                .update({ supabase_album_photos: [...locationSupabasePhotoUrls] })
+                .eq('id', placeId);
+              if (checkpointError) {
+                const checkpointFailure = new Error(
+                  `Photo ${currentPhotoNumber} is in Storage, but its resume checkpoint could not be saved: ${checkpointError.message || checkpointError}`
+                );
+                checkpointFailure.photoUrlListSaveError = true;
+                checkpointFailure.cause = checkpointError;
+                throw checkpointFailure;
+              }
+              setPlaces((current) => current.map((item) => (
+                String(item.id) === placeId
+                  ? { ...item, supabase_album_photos: [...locationSupabasePhotoUrls] }
+                  : item
+              )));
               if (result === 'existing') locationExisting += 1;
               else locationTransferred += 1;
             } catch (error) {
               if (isStoragePolicyError(error)) throw error;
+              if (error?.photoUrlListSaveError) throw error;
               if (error?.pauseTransfer) {
                 stopReason = error;
                 stopReasonType = 'google-rate-limit';
                 throw error;
               }
               locationErrors.push({ error, photo, photoNumber: currentPhotoNumber });
+              stopLocationAfterPhotoError = true;
             }
-            if (!stopReason) {
-              await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            if (stopReason || stopLocationAfterPhotoError) break;
+            if (!stopReason && photoIndex + 1 < photos.length) {
+              await new Promise((resolve) => window.setTimeout(resolve, GOOGLE_PHOTO_TRANSFER_DELAY_MS));
             }
           }
 
@@ -3345,7 +3524,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               label,
               1,
               error,
-              'Create the supabase_album_photos JSONB column with the supplied SQL, then rerun; uploaded files will be skipped.'
+              'Ensure travel_bucket_list.supabase_album_photos exists and is writable, then reopen Admin; uploaded files remain in Storage.'
             );
             logClientError(error, {
               errorType: 'Supabase photo URL list update',
@@ -3366,7 +3545,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               1,
               error,
               error?.pauseTransfer
-                ? 'Google temporarily limited image requests. The transfer is paused; wait before rerunning.'
+                ? 'This album will resume from its saved photo checkpoint on the next Colombo day.'
                 : 'Correct the Storage error, then rerun; uploaded files will be skipped.'
             );
             logClientError(error, {
@@ -3400,7 +3579,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     };
 
     try {
-      // Keep one source request in flight and space requests to Google by 1.5s.
+      // Keep one source request in flight and space requests to Google by 10s.
       await createNextTransfer();
       const remaining = Math.max(0, targets.length - completed - failed - skipped);
       skipped += remaining;
@@ -3423,7 +3602,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       });
       triggerToast(stopReason
         ? stopReasonType === 'google-rate-limit'
-          ? `Google temporarily limited image requests. Transfer paused after ${completed} completed locations; wait before rerunning.`
+          ? `Google limited requests for ${selectedTarget.place.place_name}. Its remaining photos will resume tomorrow.`
           : `Storage denied uploads. ${completed} locations completed, ${failed} failed, ${skipped} skipped. Apply the policy and rerun.`
         : `Photo backup finished: ${transferredPhotos} uploaded, ${existingPhotos} already in Supabase, ${failed} locations with errors.`);
     } finally {
@@ -5190,6 +5369,26 @@ const REFRESH_INTERVAL_SECONDS = 600;
   }, [isLoggedIn, refreshAllData]);
 
   useEffect(() => {
+    const untilNextColomboDay = Math.max(1000, getNextColomboDayStart().getTime() - Date.now() + 1000);
+    const timer = window.setTimeout(() => setPhotoAlbumSyncDayKey(getColomboDateKey()), untilNextColomboDay);
+    return () => window.clearTimeout(timer);
+  }, [photoAlbumSyncDayKey]);
+
+  useEffect(() => {
+    if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress) return;
+    if (autoPhotoAlbumSyncDayRef.current === photoAlbumSyncDayKey) return;
+
+    autoPhotoAlbumSyncDayRef.current = photoAlbumSyncDayKey;
+
+    const hasPendingAlbum = places.some((place) => (
+      getLocationPhotoAssets(place).length > 0 && !isSupabasePhotoAlbumComplete(place)
+    ));
+    if (!hasPendingAlbum) return;
+
+    void transferGooglePhotosToSupabase(places, { automatic: true });
+  }, [isLoggedIn, mapDataLoaded, places, photoAlbumSyncDayKey, bulkGenerationProgress?.running, photoTransferInProgress]);
+
+  useEffect(() => {
     if (!isLoggedIn || activeTab !== 'articles') return undefined;
     void loadSavedReferenceArticles();
     return undefined;
@@ -5282,7 +5481,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     const photoUrls = parsePhotoAlbumUrls(locationAlbumEditor.urlsText);
     if (photoUrls.length === 0) {
-      triggerToast('Add at least one Google Photos share URL before submitting.');
+      triggerToast('No individual Google Photos image URLs were found. Paste the PublicAlbum embed code or direct photo URLs.');
       return;
     }
     const invalidPhotoUrl = photoUrls.find((url) => {
@@ -5301,14 +5500,24 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     setLocationAlbumSubmitting(true);
     try {
-      const saved = await updatePlaceField(place.id, 'album_photos', photoUrls);
-      if (!saved) return;
+      const { error: saveError } = await supabaseClient
+        .from('travel_bucket_list')
+        .update({ album_photos: photoUrls, supabase_album_photos: [] })
+        .eq('id', place.id);
+      if (saveError) throw saveError;
+
+      setPlaces((current) => current.map((item) => (
+        String(item.id) === String(place.id)
+          ? { ...item, album_photos: photoUrls, supabase_album_photos: [] }
+          : item
+      )));
+      void refreshAllData();
 
       setLocationAlbumEditor(null);
       if (place.status === 'done') {
-        await transferGooglePhotosToSupabase([{ ...place, album_photos: photoUrls }]);
+        await transferGooglePhotosToSupabase([{ ...place, album_photos: photoUrls, supabase_album_photos: [] }]);
       } else {
-        triggerToast('Photo URLs saved. Mark this location Done to create its Supabase album and transfer the photos.');
+        triggerToast('Photo URLs saved. Mark this location Done to queue its album for the daily Supabase sync.');
       }
     } catch (error) {
       logClientError(error, {
@@ -8659,7 +8868,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     ? mapsPhotoDownloadProgress
     : null;
   const photoTransferLocationCount = places.filter((place) => (
-    place?.id && String(place?.place_name || '').trim() && getLocationPhotoAssets(place).length > 0
+    place?.id
+    && String(place?.place_name || '').trim()
+    && getLocationPhotoAssets(place).length > 0
+    && !isSupabasePhotoAlbumComplete(place)
   )).length;
   const bulkTaskRunning = Boolean(
     bulkGenerationProgress?.running
@@ -8678,7 +8890,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             My Journal Admin
           </h1>
           <nav className="flex min-w-0 max-w-full overflow-x-auto no-scrollbar bg-slate-100 p-1 rounded-xl gap-1">
-            {['places', 'social', 'articles', 'map', 'dashboard', 'automation', 'error-logs'].map(t => (
+            {['places', 'social', 'articles', 'map', 'automation', 'dashboard', 'error-logs'].map(t => (
               <button
                 key={t}
                 onClick={() => {
@@ -11350,11 +11562,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     </button>
                   </div>
                   <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
-                    <p className="text-xs font-black text-slate-900">Transfer Photos to Supabase</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Copy unique shared image URLs from each location’s album_photos array.</p>
-                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Transfers one image at a time with a delay and pauses on Google rate-limit responses." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
+                    <p className="text-xs font-black text-slate-900">Daily Photo Album Sync</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes one pending album per Colombo day. If you close Admin mid-sync, the remaining photos resume next day. Images are fetched one at a time with a 10-second pause.</p>
+                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes one pending album per Colombo day after Admin loads. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
                       <Icon name={photoTransferInProgress ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${photoTransferInProgress ? 'animate-spin' : ''}`} />
-                      {photoTransferInProgress ? 'Transferring photos…' : `Transfer photos · ${photoTransferLocationCount} locations`}
+                      {photoTransferInProgress ? 'Syncing album…' : `Sync next album · ${photoTransferLocationCount} queued`}
                     </button>
                   </div>
                   <div className="rounded-2xl border border-amber-100 bg-amber-50/50 p-4">
@@ -12213,7 +12425,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   Photo Album · {locationAlbumEditor.placeName}
                 </h2>
                 <p className="mt-2 text-xs leading-relaxed text-slate-500">
-                  Paste the individual Google Photos share URLs, one per line. Include the cover URL here too; only URLs saved in <code className="font-bold">album_photos</code> are transferred.
+                  Paste the PublicAlbum embed HTML or direct photo URLs. The app extracts only individual Google Photos image links, including the cover; album and script links are ignored.
                 </p>
               </div>
               <button
@@ -12228,18 +12440,39 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             </header>
 
             <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
-              <label htmlFor="location-photo-album-urls" className="mb-2 block text-[10px] font-black uppercase tracking-wide text-slate-600">
-                Google Photos URLs
-              </label>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="location-photo-album-urls" className="block text-[10px] font-black uppercase tracking-wide text-slate-600">
+                  Embed HTML or photo URLs
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const photoUrls = parsePhotoAlbumUrls(locationAlbumEditor.urlsText);
+                    if (!photoUrls.length) {
+                      triggerToast('No individual Google Photos image URLs were found in this input.');
+                      return;
+                    }
+                    setLocationAlbumEditor((editor) => editor ? { ...editor, urlsText: photoUrls.join('\n') } : editor);
+                    triggerToast(`Extracted ${photoUrls.length} unique Google Photos image URLs.`);
+                  }}
+                  disabled={locationAlbumSubmitting}
+                  className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[8px] font-black uppercase text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                >
+                  Extract photo URLs
+                </button>
+              </div>
               <textarea
                 id="location-photo-album-urls"
                 value={locationAlbumEditor.urlsText}
                 onChange={(event) => setLocationAlbumEditor((editor) => editor ? { ...editor, urlsText: event.target.value } : editor)}
                 disabled={locationAlbumSubmitting}
-                placeholder="https://lh3.googleusercontent.com/pw/...=w1920-h1080"
+                placeholder={'Paste PublicAlbum embed HTML or individual photo URLs, for example:\n<object data="https://lh3.googleusercontent.com/pw/...=w1920-h1080"></object>'}
                 rows={10}
                 className="w-full resize-y rounded-2xl border border-slate-200 bg-slate-50 p-4 font-mono text-[11px] leading-relaxed text-slate-700 outline-none transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100 disabled:opacity-60"
               />
+              <p className="mt-2 text-[9px] font-semibold text-slate-500">
+                {parsePhotoAlbumUrls(locationAlbumEditor.urlsText).length} unique photo URL(s) detected. Submit also extracts and normalizes URLs automatically.
+              </p>
               <div className="mt-3 rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 text-[10px] leading-relaxed text-emerald-900">
                 {locationAlbumEditor.status === 'done'
                   ? 'Submitting will save the URLs, create or reuse this location’s named folder in the Photo Albums bucket, and transfer its photos. Files already present are skipped.'
