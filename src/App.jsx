@@ -5411,13 +5411,17 @@ const REFRESH_INTERVAL_SECONDS = 600;
   const updatePlaceField = async (id, field, value) => {
     // 1. Prepare update object. Ensure value isn't undefined to prevent DB errors.
     const updateData = { [field]: value ?? null };
+    const currentPlace = places.find((place) => place.id === id);
 
-    // 2. Update timestamp if status changes
-    if (field === 'status') {
+    // Completion time is recorded only on the pending -> done/completed edge.
+    // Reopening a completed place or re-saving its existing status preserves it.
+    const isPendingToCompleted = field === 'status'
+      && currentPlace?.status === 'pending'
+      && ['done', 'completed'].includes(String(value || '').toLowerCase());
+    if (isPendingToCompleted) {
       updateData.created_at = new Date().toISOString();
     }
 
-    const currentPlace = places.find((place) => place.id === id);
     const previousValues = Object.fromEntries(
       Object.keys(updateData).map((key) => [key, currentPlace?.[key]])
     );
@@ -6955,14 +6959,16 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       // Generate clean URL slug for the place
       const generatedSlug = generateCleanSlug(place.place_name);
 
-      // 1. Save Article to Database with slug & update created_at timestamp
-      await saveArticleUpdate({
+      // Saving or rebuilding an article must not refresh the location date.
+      // Only an actual pending -> done transition records a new completion date.
+      const articleUpdate = {
         ai_article: articleData,
         status: 'done',
         slug: generatedSlug,
-        is_indexed: false, // Set false initially until IndexNow confirms
-        created_at: new Date().toISOString(),
-      });
+        is_indexed: false // Set false initially until IndexNow confirms
+      };
+      if (place.status === 'pending') articleUpdate.created_at = new Date().toISOString();
+      await saveArticleUpdate(articleUpdate);
 
       // 2. Trigger IndexNow with place name and dummy array to generate /gallery/ link
       const indexSuccess = await triggerIndexNow(place.place_name, [1]);
