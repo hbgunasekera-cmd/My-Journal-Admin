@@ -3002,10 +3002,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
     let completed = 0;
     let failed = 0;
     let nextIndex = 0;
+    let stopReason = null;
     const workerCount = Math.min(5, targets.length);
 
     const createNextAlbum = async () => {
-      while (nextIndex < targets.length) {
+      while (nextIndex < targets.length && !stopReason) {
         const place = targets[nextIndex++];
         const placeId = String(place.id);
         const { folder, label } = folderNames.get(placeId);
@@ -3036,27 +3037,34 @@ const REFRESH_INTERVAL_SECONDS = 600;
         } catch (error) {
           failed += 1;
           const isStoragePolicyError = /row-level security|rls policy/i.test(String(error?.message || ''));
-          recordBulkGenerationError(
-            operation,
-            label,
-            1,
-            error,
-            isStoragePolicyError
-              ? 'Apply the bucket-scoped Photo Albums INSERT policy in Supabase, then rerun album setup'
-              : 'Correct the Storage error, then rerun album setup'
-          );
-          logClientError(error, {
-            errorType: 'Supabase photo album setup',
-            source: `storage/${bucketName}`,
-            context: {
-              task: 'google-photos-backup',
-              action: 'create-location-album',
-              location_id: placeId,
-              place_name: String(place.place_name || ''),
-              bucket: bucketName,
-              object_path: markerPath
-            }
-          });
+          const isFirstStoragePolicyError = isStoragePolicyError && !stopReason;
+          if (isStoragePolicyError && !stopReason) stopReason = error;
+
+          // RLS denial is a bucket-wide configuration failure. Keep one actionable
+          // log record instead of reporting the same problem for every location.
+          if (!stopReason || isFirstStoragePolicyError) {
+            recordBulkGenerationError(
+              operation,
+              label,
+              1,
+              error,
+              isStoragePolicyError
+                ? 'Apply the bucket-scoped Photo Albums INSERT policy in Supabase, then rerun album setup'
+                : 'Correct the Storage error, then rerun album setup'
+            );
+            logClientError(error, {
+              errorType: 'Supabase photo album setup',
+              source: `storage/${bucketName}`,
+              context: {
+                task: 'google-photos-backup',
+                action: 'create-location-album',
+                location_id: placeId,
+                place_name: String(place.place_name || ''),
+                bucket: bucketName,
+                object_path: markerPath
+              }
+            });
+          }
         }
 
         updateBulkGenerationProgress({ completed, failed, current: completed + failed });
@@ -3065,10 +3073,20 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     try {
       await Promise.all(Array.from({ length: workerCount }, () => createNextAlbum()));
-      updateBulkGenerationProgress({ completed, failed, running: false });
-      triggerToast(failed
-        ? `Created or refreshed ${completed} of ${targets.length} albums; ${failed} failed. Details are in Bulk Operation Details.`
-        : `Created or refreshed ${completed} location albums in the Photo Albums bucket.`);
+      const skipped = Math.max(0, targets.length - completed - failed);
+      updateBulkGenerationProgress({
+        completed,
+        failed,
+        skipped,
+        stopped: Boolean(stopReason),
+        stopLabel: stopReason ? 'Stopped: Storage permission denied' : '',
+        running: false
+      });
+      triggerToast(stopReason
+        ? `Storage denied album creation. ${completed} completed, ${failed} failed, ${skipped} skipped. Apply the Storage policy, then rerun.`
+        : failed
+          ? `Created ${completed} of ${targets.length} albums; ${failed} failed. Details are in Bulk Operation Details.`
+          : `Created or found ${completed} location albums in the Photo Albums bucket.`);
     } finally {
       photoAlbumCreationInProgressRef.current = false;
       setPhotoAlbumCreationInProgress(false);
@@ -11596,7 +11614,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                   <div className="flex items-center justify-between mt-1 text-[11px] text-emerald-800">
                     <span>{bulkGenerationProgress.completed}/{bulkGenerationProgress.total}</span>
-                    <span>{bulkGenerationProgress.running ? 'In progress' : 'Finished'}</span>
+                    <span>{bulkGenerationProgress.running
+                      ? 'In progress'
+                      : bulkGenerationProgress.stopped
+                        ? `${bulkGenerationProgress.skipped || 0} skipped`
+                        : 'Finished'}</span>
                   </div>
                   <div
                     className="h-2 mt-3 overflow-hidden rounded-full bg-emerald-100"
@@ -11622,7 +11644,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                   <div className="flex items-center justify-between mt-1 text-[11px] text-rose-800">
                     <span>{bulkGenerationProgress.failed}/{bulkGenerationProgress.total}</span>
-                    <span>{bulkGenerationProgress.running ? 'Failed or awaiting retry' : 'Failed'}</span>
+                    <span>{bulkGenerationProgress.running
+                      ? 'Failed or awaiting retry'
+                      : bulkGenerationProgress.stopLabel || 'Failed'}</span>
                   </div>
                   <div
                     className="h-2 mt-3 overflow-hidden rounded-full bg-rose-100"
