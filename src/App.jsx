@@ -2982,13 +2982,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
     startBulkGenerationProgress(operation, targets.length);
 
     const getFolderBase = (place) => {
-      const name = String(place.place_name || '')
-        .trim()
-        .replace(/[\\/\u0000-\u001f\u007f]/g, '-')
-        .replace(/\s+/g, ' ')
-        .replace(/^\.+|\.+$/g, '')
-        .slice(0, 120);
-      return name || `Location ${String(place.id).slice(0, 8)}`;
+      const slug = generateCleanSlug(place.place_name || '').slice(0, 110);
+      return slug || `location-${String(place.id).slice(0, 8).toLowerCase()}`;
     };
     const folderBaseCounts = new Map();
     targets.forEach((place) => {
@@ -2999,8 +2994,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const folderNames = new Map(targets.map((place) => {
       const base = getFolderBase(place);
       const duplicate = folderBaseCounts.get(base.toLocaleLowerCase()) > 1;
-      const folder = duplicate ? `${base} (${String(place.id).slice(0, 8)})` : base;
-      return [String(place.id), { folder, label: duplicate ? `${base} (${String(place.id).slice(0, 8)})` : base }];
+      const idSuffix = String(place.id).slice(0, 8).toLowerCase();
+      const folder = duplicate ? `${base}-${idSuffix}` : base;
+      return [String(place.id), { folder, label: duplicate ? `${base} (${idSuffix})` : base }];
     }));
 
     let completed = 0;
@@ -3026,15 +3022,29 @@ const REFRESH_INTERVAL_SECONDS = 600;
             .from(bucketName)
             .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
               contentType: 'application/json',
-              upsert: true
+              upsert: false
             });
-          if (error) throw error;
+          if (error) {
+            const isExistingMarker = Number(error.statusCode) === 409
+              || error.error === 'Duplicate'
+              || /already exists|duplicate/i.test(String(error.message || ''));
+            if (!isExistingMarker) throw error;
+          }
 
           completed += 1;
           clearBulkGenerationErrorsForPlace(operation, label);
         } catch (error) {
           failed += 1;
-          recordBulkGenerationError(operation, label, 1, error, 'Check Storage bucket write access, then rerun album setup');
+          const isStoragePolicyError = /row-level security|rls policy/i.test(String(error?.message || ''));
+          recordBulkGenerationError(
+            operation,
+            label,
+            1,
+            error,
+            isStoragePolicyError
+              ? 'Apply the bucket-scoped Photo Albums INSERT policy in Supabase, then rerun album setup'
+              : 'Correct the Storage error, then rerun album setup'
+          );
           logClientError(error, {
             errorType: 'Supabase photo album setup',
             source: `storage/${bucketName}`,
