@@ -9350,6 +9350,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   const hasArticle = Boolean(p.ai_article?.story || p.ai_article?.description);
                   const hasFactCheck = isArticleFactCheckedForPlace(p.ai_article, p);
                   const hasAiOnlyFallback = p.ai_article?.fact_check_mode === 'ai_only_fallback';
+                  const hasSupabasePhotoBackup = isSupabasePhotoAlbumComplete(p);
                   const governingOrgValue = resolveGoverningOrgValue(p.governing_org);
                   const governingOrgOption = GOVERNING_ORG_OPTIONS.find((option) => option.value === governingOrgValue);
 
@@ -9385,6 +9386,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                         {/* ACTION 1: MANUAL STATUS TOGGLE SWITCH */}
                         <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5">
+                          {hasSupabasePhotoBackup && (
+                            <span
+                              role="img"
+                              aria-label="Google Photos album fully backed up to Supabase"
+                              title="Google Photos album fully backed up to Supabase"
+                              className="h-2.5 w-2.5 rounded-full border border-white bg-purple-600 shadow"
+                            />
+                          )}
                           {hasArticle && (
                             <span
                               role="img"
