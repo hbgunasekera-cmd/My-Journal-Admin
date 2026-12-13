@@ -55,6 +55,42 @@ const describeError = (error) => {
   };
 };
 
+const stringifyErrorField = (value) => {
+  if (value == null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value instanceof Error) return value.message || value.name;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+};
+
+const normalizeHandledError = (error) => {
+  if (error instanceof Error) return error;
+  if (!error || typeof error !== 'object') return new Error(String(error || 'Unknown error'));
+
+  const message = stringifyErrorField(error.message)
+    || stringifyErrorField(error.error_description)
+    || stringifyErrorField(error.error)
+    || stringifyErrorField(error)
+    || 'Unknown error';
+  const extraDetails = [
+    error.code ? `code: ${stringifyErrorField(error.code)}` : '',
+    error.details ? `details: ${stringifyErrorField(error.details)}` : '',
+    error.hint ? `hint: ${stringifyErrorField(error.hint)}` : '',
+    error.status || error.statusCode ? `HTTP status: ${stringifyErrorField(error.status || error.statusCode)}` : ''
+  ].filter(Boolean);
+  const normalized = new Error([message, ...extraDetails].join(' · '));
+  normalized.name = typeof error.name === 'string' && error.name.trim()
+    ? error.name.trim()
+    : (error.constructor?.name || 'Error');
+  if (error.code != null) normalized.code = stringifyErrorField(error.code);
+  if (typeof error.stack === 'string') normalized.stack = error.stack;
+  return normalized;
+};
+
 const cleanContext = (context) => {
   if (!context || typeof context !== 'object' || Array.isArray(context)) return {};
   const cleaned = {};
@@ -119,7 +155,7 @@ export function reportClientError(error, options = {}) {
 // The console wrapper below attaches the structured metadata so this creates a
 // single Error Logs row instead of a generic duplicate console-error row.
 export function logClientError(error, options = {}) {
-  const normalizedError = error instanceof Error ? error : new Error(String(error || 'Unknown error'));
+  const normalizedError = normalizeHandledError(error);
   consoleErrorMetadata.set(normalizedError, options);
   console.error(`[${options.errorType || 'Application error'}]`, normalizedError, options.context || {});
   if (!installed) {

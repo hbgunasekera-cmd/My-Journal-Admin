@@ -68,6 +68,39 @@ const getColomboDateKey = (date = new Date()) => {
   return `${values.year}-${values.month}-${values.day}`;
 };
 
+const getErrorFieldText = (value) => {
+  if (value == null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value instanceof Error) return value.message || value.name;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+};
+
+const describeDatabaseError = (error) => {
+  const fields = error && typeof error === 'object' ? error : {};
+  const code = getErrorFieldText(fields.code || fields.error_code);
+  const message = getErrorFieldText(fields.message)
+    || getErrorFieldText(fields.error_description)
+    || getErrorFieldText(fields.error)
+    || getErrorFieldText(error)
+    || 'Unknown database error';
+  const details = getErrorFieldText(fields.details);
+  const hint = getErrorFieldText(fields.hint);
+  const status = getErrorFieldText(fields.status || fields.statusCode);
+  const formatted = [
+    message,
+    code ? `code: ${code}` : '',
+    details ? `details: ${details}` : '',
+    hint ? `hint: ${hint}` : '',
+    status ? `HTTP status: ${status}` : ''
+  ].filter(Boolean).join(' · ');
+  return { code, message, details, hint, status, formatted: formatted.slice(0, 1800) };
+};
+
 const GOOGLE_PHOTO_TRANSFER_DELAY_MS = 10_000;
 
 // --- Drag and Drop Engine ---
@@ -3314,7 +3347,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
       if (String(error?.code || '') === '23505') {
         triggerToast('Another album sync has reserved this time slot. The app will retry when the next window opens.');
       } else {
-        logClientError(error, {
+        const rpcError = describeDatabaseError(error);
+        const errorMessage = rpcError.formatted;
+        const normalizedError = new Error(errorMessage);
+        normalizedError.name = getErrorFieldText(error?.name) || 'Database RPC Error';
+        if (rpcError.code) normalizedError.code = rpcError.code;
+        if (typeof error?.stack === 'string') normalizedError.stack = error.stack;
+        const missingRpc = /PGRST202|42883/i.test(rpcError.code)
+          || /could not find the function|function .* does not exist|schema cache/i.test(errorMessage);
+
+        logClientError(normalizedError, {
           errorType: 'Photo album daily sync schedule',
           source: '/rest/v1/rpc/reserve_photo_album_sync',
           context: {
@@ -3323,10 +3365,17 @@ const REFRESH_INTERVAL_SECONDS = 600;
             location_id: String(selectedTarget.place.id),
             place_name: String(selectedTarget.place.place_name || ''),
             daily_limit: 3,
-            minimum_interval_hours: 2
+            minimum_interval_hours: 2,
+            backend_error_code: rpcError.code || null,
+            backend_error_message: rpcError.message || null,
+            backend_error_details: rpcError.details || null,
+            backend_error_hint: rpcError.hint || null,
+            backend_http_status: rpcError.status || null
           }
         });
-        triggerToast(`Could not reserve the album sync window. Apply the photo album sync SQL migration, then retry: ${error?.message || error}`);
+        triggerToast(missingRpc
+          ? `Album sync RPC is unavailable. Apply the photo album sync SQL migration in Supabase, then retry. ${errorMessage}`
+          : `Could not reserve the album sync window. ${errorMessage}`);
       }
       photoTransferInProgressRef.current = false;
       setPhotoTransferInProgress(false);

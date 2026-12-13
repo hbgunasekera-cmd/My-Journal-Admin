@@ -168,3 +168,6 @@ $$;
 
 revoke all on function public.reserve_photo_album_sync(uuid) from public, anon, authenticated;
 grant execute on function public.reserve_photo_album_sync(uuid) to anon, authenticated;
+
+-- Make the RPC visible immediately to PostgREST after the SQL is applied.
+notify pgrst, 'reload schema';
