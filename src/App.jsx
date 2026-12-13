@@ -2002,6 +2002,8 @@ function App() {
   const mapsPhotoDownloadInProgressRef = useRef(new Set());
   const [photoAlbumCreationInProgress, setPhotoAlbumCreationInProgress] = useState(false);
   const photoAlbumCreationInProgressRef = useRef(false);
+  const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
+  const photoTransferInProgressRef = useRef(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
   const [adminErrorLogsTotal, setAdminErrorLogsTotal] = useState(0);
   const [adminErrorLogsHasMore, setAdminErrorLogsHasMore] = useState(false);
@@ -2935,35 +2937,76 @@ const REFRESH_INTERVAL_SECONDS = 600;
     return `${description}\n\n© My Journal — ${placeName}\nFull gallery: ${generateGalleryLink(placeName)}`;
   };
 
-  const getMapsPhotoAssets = (place) => {
-    const candidates = [
-      ...(typeof place?.cover_photo_url === 'string' && place.cover_photo_url.trim()
-        ? [{ url: place.cover_photo_url.trim(), kind: 'cover', photoNumber: null }]
-        : []),
-      ...(Array.isArray(place?.album_photos)
-        ? place.album_photos.map((url, index) => ({ url: String(url || '').trim(), kind: 'gallery', photoNumber: index + 1 }))
-        : [])
-    ].filter((photo) => /^https?:\/\//i.test(photo.url));
-    const seen = new Set();
+  const getPhotoUrlFromAlbumEntry = (photo) => (
+    typeof photo === 'string'
+      ? photo
+      : photo?.url || photo?.photo_url || photo?.download_url || photo?.share_url || photo?.src || ''
+  );
 
-    const uniquePhotos = candidates.filter((photo) => {
-      try {
-        const normalized = new URL(photo.url);
-        normalized.hash = '';
-        if (normalized.hostname === 'googleusercontent.com' || normalized.hostname.endsWith('.googleusercontent.com')) {
-          normalized.pathname = normalized.pathname.replace(/=[^/]*$/, '');
-        }
-        const key = normalized.href;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      } catch {
-        return false;
+  const normalizePhotoUrlKey = (value) => {
+    try {
+      const normalized = new URL(value);
+      normalized.hash = '';
+      if (normalized.hostname === 'googleusercontent.com' || normalized.hostname.endsWith('.googleusercontent.com')) {
+        normalized.pathname = normalized.pathname.replace(/=[^/]*$/, '');
       }
+      return normalized.href;
+    } catch {
+      return '';
+    }
+  };
+
+  const getUniquePhotoAssets = (candidates) => {
+    const seen = new Set();
+    return candidates.filter((photo) => {
+      if (!/^https?:\/\//i.test(photo.url)) return false;
+      const key = normalizePhotoUrlKey(photo.url);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+
+  const getLocationPhotoAssets = (place) => {
+    const albumPhotos = Array.isArray(place?.album_photos) ? place.album_photos : [];
+    const coverKey = normalizePhotoUrlKey(String(place?.cover_photo_url || '').trim());
+    const candidates = albumPhotos.map((photo, index) => {
+      const url = String(getPhotoUrlFromAlbumEntry(photo) || '').trim();
+      return {
+        url,
+        kind: coverKey && normalizePhotoUrlKey(url) === coverKey ? 'cover' : 'gallery',
+        photoNumber: index + 1
+      };
+    });
+    return getUniquePhotoAssets(candidates);
+  };
+
+  const getMapsPhotoAssets = (place) => {
+    const coverPhoto = typeof place?.cover_photo_url === 'string' && place.cover_photo_url.trim()
+      ? [{ url: place.cover_photo_url.trim(), kind: 'cover', photoNumber: null }]
+      : [];
+    return getUniquePhotoAssets([...coverPhoto, ...getLocationPhotoAssets(place)]).slice(0, 8);
+  };
+
+  const getSupabasePhotoAlbumFolders = (sourcePlaces) => {
+    const targets = sourcePlaces.filter((place) => place?.id && String(place?.place_name || '').trim());
+    const getFolderBase = (place) => {
+      const slug = generateCleanSlug(place.place_name || '').slice(0, 110);
+      return slug || `location-${String(place.id).slice(0, 8).toLowerCase()}`;
+    };
+    const folderBaseCounts = new Map();
+    targets.forEach((place) => {
+      const key = getFolderBase(place).toLocaleLowerCase();
+      folderBaseCounts.set(key, (folderBaseCounts.get(key) || 0) + 1);
     });
 
-    // Keep the Maps contribution set compact: the cover plus at most seven gallery photos.
-    return uniquePhotos.slice(0, 8);
+    return new Map(targets.map((place) => {
+      const base = getFolderBase(place);
+      const duplicate = folderBaseCounts.get(base.toLocaleLowerCase()) > 1;
+      const idSuffix = String(place.id).slice(0, 8).toLowerCase();
+      const folder = duplicate ? `${base}-${idSuffix}` : base;
+      return [String(place.id), { folder, label: duplicate ? `${base} (${idSuffix})` : base }];
+    }));
   };
 
   const createSupabasePhotoAlbums = async () => {
@@ -2981,23 +3024,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     setPhotoAlbumCreationInProgress(true);
     startBulkGenerationProgress(operation, targets.length);
 
-    const getFolderBase = (place) => {
-      const slug = generateCleanSlug(place.place_name || '').slice(0, 110);
-      return slug || `location-${String(place.id).slice(0, 8).toLowerCase()}`;
-    };
-    const folderBaseCounts = new Map();
-    targets.forEach((place) => {
-      const base = getFolderBase(place);
-      const key = base.toLocaleLowerCase();
-      folderBaseCounts.set(key, (folderBaseCounts.get(key) || 0) + 1);
-    });
-    const folderNames = new Map(targets.map((place) => {
-      const base = getFolderBase(place);
-      const duplicate = folderBaseCounts.get(base.toLocaleLowerCase()) > 1;
-      const idSuffix = String(place.id).slice(0, 8).toLowerCase();
-      const folder = duplicate ? `${base}-${idSuffix}` : base;
-      return [String(place.id), { folder, label: duplicate ? `${base} (${idSuffix})` : base }];
-    }));
+    const folderNames = getSupabasePhotoAlbumFolders(targets);
 
     let completed = 0;
     let failed = 0;
@@ -3090,6 +3117,264 @@ const REFRESH_INTERVAL_SECONDS = 600;
     } finally {
       photoAlbumCreationInProgressRef.current = false;
       setPhotoAlbumCreationInProgress(false);
+    }
+  };
+
+  const transferGooglePhotosToSupabase = async () => {
+    const operation = 'Google Photos backup to Supabase';
+    const bucketName = 'Photo Albums';
+    if (photoTransferInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
+
+    const targets = places
+      .filter((place) => place?.id && String(place?.place_name || '').trim())
+      .map((place) => ({ place, photos: getLocationPhotoAssets(place) }))
+      .filter(({ photos }) => photos.length > 0);
+    if (!targets.length) {
+      triggerToast('No Google Photos links are saved in the album_photos column.');
+      return;
+    }
+
+    photoTransferInProgressRef.current = true;
+    setPhotoTransferInProgress(true);
+    startBulkGenerationProgress(operation, targets.length);
+
+    const folderNames = getSupabasePhotoAlbumFolders(places);
+    const totalPhotos = targets.reduce((total, target) => total + target.photos.length, 0);
+    let completed = 0;
+    let failed = 0;
+    let skipped = 0;
+    let nextIndex = 0;
+    let stopReason = null;
+    let stopReasonType = null;
+    let policyErrorLogged = false;
+    let transferredPhotos = 0;
+    let existingPhotos = 0;
+
+    const isDuplicateObject = (error) => Number(error?.statusCode) === 409
+      || error?.error === 'Duplicate'
+      || /already exists|duplicate/i.test(String(error?.message || ''));
+    const isStoragePolicyError = (error) => /row-level security|rls policy|new row violates/i
+      .test(String(error?.message || ''));
+    const uploadObject = async (path, body, contentType) => {
+      const { error } = await supabaseClient.storage
+        .from(bucketName)
+        .upload(path, body, { contentType, cacheControl: '31536000', upsert: false });
+      if (!error) return 'uploaded';
+      if (isDuplicateObject(error)) return 'existing';
+      throw error;
+    };
+
+    const createNextTransfer = async () => {
+      while (nextIndex < targets.length && !stopReason) {
+        const { place, photos } = targets[nextIndex++];
+        const placeId = String(place.id);
+        const { folder, label } = folderNames.get(placeId) || {
+          folder: `location-${placeId.slice(0, 8).toLowerCase()}`,
+          label: String(place.place_name || placeId)
+        };
+        const locationErrors = [];
+        let locationTransferred = 0;
+        let locationExisting = 0;
+        let currentPhotoNumber = null;
+
+        try {
+          updateBulkGenerationProgress({ currentLabel: `${label} · preparing album` });
+          const marker = {
+            location_id: placeId,
+            place_name: String(place.place_name).trim(),
+            category: String(place.category || 'Location'),
+            locality: String(place.locality || ''),
+            source: 'Google Photos backup'
+          };
+          await uploadObject(`${folder}/album.json`, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), 'application/json');
+
+          for (let photoIndex = 0; photoIndex < photos.length && !stopReason; photoIndex += 1) {
+            const photo = photos[photoIndex];
+            currentPhotoNumber = photoIndex + 1;
+            updateBulkGenerationProgress({
+              currentLabel: `${label} · photo ${currentPhotoNumber}/${photos.length} · ${completed + failed + skipped + 1}/${targets.length} locations`
+            });
+
+            try {
+              const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(photo.url)}`);
+              if (!response.ok) {
+                let reason = `Google Photos image fetch failed with HTTP ${response.status}.`;
+                try {
+                  const result = await response.json();
+                  if (result?.error) reason = result.error;
+                } catch {
+                  // Keep the HTTP status fallback for non-JSON responses.
+                }
+                const fetchError = new Error(reason);
+                fetchError.status = response.status;
+                fetchError.pauseTransfer = [429, 503].includes(response.status);
+                throw fetchError;
+              }
+
+              const imageBlob = await response.blob();
+              const mimeType = String(imageBlob.type || '').split(';')[0].toLowerCase();
+              const extension = ({
+                'image/jpeg': 'jpg',
+                'image/jpg': 'jpg',
+                'image/png': 'png',
+                'image/webp': 'webp',
+                'image/gif': 'gif',
+                'image/avif': 'avif'
+              })[mimeType];
+              if (!mimeType.startsWith('image/') || !extension || imageBlob.size === 0) {
+                throw new Error('The saved Google Photos link did not return a supported image.');
+              }
+
+              const filename = photo.kind === 'cover'
+                ? `cover.${extension}`
+                : `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
+              const result = await uploadObject(`${folder}/${filename}`, imageBlob, mimeType);
+              if (result === 'existing') locationExisting += 1;
+              else locationTransferred += 1;
+            } catch (error) {
+              if (isStoragePolicyError(error)) throw error;
+              if (error?.pauseTransfer) {
+                stopReason = error;
+                stopReasonType = 'google-rate-limit';
+                throw error;
+              }
+              locationErrors.push({ error, photo, photoNumber: currentPhotoNumber });
+            }
+            if (!stopReason) {
+              await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            }
+          }
+
+          transferredPhotos += locationTransferred;
+          existingPhotos += locationExisting;
+
+          if (stopReason) {
+            skipped += 1;
+          } else if (locationErrors.length) {
+            failed += 1;
+            const firstFailure = locationErrors[0];
+            const summary = locationErrors.length === 1
+              ? `Photo ${firstFailure.photoNumber} failed: ${firstFailure.error?.message || firstFailure.error}`
+              : `${locationErrors.length} of ${photos.length} photos failed. First error: ${firstFailure.error?.message || firstFailure.error}`;
+            const failure = new Error(summary);
+            recordBulkGenerationError(operation, label, 1, failure, 'Check the saved photo link or Storage access, then rerun; successful files will be skipped.');
+            logClientError(firstFailure.error, {
+              errorType: 'Google Photos backup to Supabase',
+              source: `storage/${bucketName}`,
+              context: {
+                task: 'google-photos-backup',
+                action: 'transfer-location-photos',
+                location_id: placeId,
+                place_name: String(place.place_name || ''),
+                bucket: bucketName,
+                object_path: `${folder}/${firstFailure.photo?.kind === 'cover' ? 'cover' : `photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`}`,
+                failed_photo_count: locationErrors.length,
+                location_photo_count: photos.length
+              }
+            });
+          } else {
+            completed += 1;
+            clearBulkGenerationErrorsForPlace(operation, label);
+          }
+        } catch (error) {
+          failed += 1;
+          transferredPhotos += locationTransferred;
+          existingPhotos += locationExisting;
+          if (isStoragePolicyError(error)) {
+            if (!stopReason) stopReason = error;
+            stopReasonType = 'storage-policy';
+            if (!policyErrorLogged) {
+              policyErrorLogged = true;
+              recordBulkGenerationError(
+                operation,
+                label,
+                1,
+                error,
+                'Apply the Photo Albums marker-and-image INSERT policy in Supabase, then rerun; uploaded files will be skipped.'
+              );
+              logClientError(error, {
+                errorType: 'Supabase photo album upload policy',
+                source: `storage/${bucketName}`,
+                context: {
+                  task: 'google-photos-backup',
+                  action: 'transfer-location-photos',
+                  location_id: placeId,
+                  place_name: String(place.place_name || ''),
+                  bucket: bucketName,
+                  photo_number: currentPhotoNumber || 0
+                }
+              });
+            }
+          } else {
+            recordBulkGenerationError(
+              operation,
+              label,
+              1,
+              error,
+              error?.pauseTransfer
+                ? 'Google temporarily limited image requests. The transfer is paused; wait before rerunning.'
+                : 'Correct the Storage error, then rerun; uploaded files will be skipped.'
+            );
+            logClientError(error, {
+              errorType: error?.pauseTransfer ? 'Google Photos source rate limit' : 'Google Photos backup to Supabase',
+              source: `storage/${bucketName}`,
+              context: {
+                task: 'google-photos-backup',
+                action: 'transfer-location-photos',
+                location_id: placeId,
+                place_name: String(place.place_name || ''),
+                bucket: bucketName,
+                photo_number: currentPhotoNumber || 0,
+                location_photo_count: photos.length
+              }
+            });
+          }
+        }
+
+        updateBulkGenerationProgress({
+          completed,
+          failed,
+          skipped,
+          current: completed + failed + skipped,
+          currentLabel: stopReason
+            ? stopReasonType === 'google-rate-limit'
+              ? 'Google temporarily limited requests; remaining transfers are paused'
+              : 'Storage permission denied; stopping remaining transfers'
+            : `${transferredPhotos} uploaded · ${existingPhotos} already present · ${totalPhotos} photos total`
+        });
+      }
+    };
+
+    try {
+      // Keep one source request in flight and space requests to Google by 1.5s.
+      await createNextTransfer();
+      const remaining = Math.max(0, targets.length - completed - failed - skipped);
+      skipped += remaining;
+      updateBulkGenerationProgress({
+        completed,
+        failed,
+        skipped,
+        stopped: Boolean(stopReason),
+        stopLabel: stopReason
+          ? stopReasonType === 'google-rate-limit'
+            ? 'Paused: Google image host is limiting requests'
+            : 'Stopped: Storage permission denied'
+          : '',
+        currentLabel: stopReason
+          ? stopReasonType === 'google-rate-limit'
+            ? 'Wait before resuming so the image host is not overloaded'
+            : 'Apply the bucket policy, then rerun the transfer'
+          : `${transferredPhotos} uploaded · ${existingPhotos} already present · ${totalPhotos} photos total`,
+        running: false
+      });
+      triggerToast(stopReason
+        ? stopReasonType === 'google-rate-limit'
+          ? `Google temporarily limited image requests. Transfer paused after ${completed} completed locations; wait before rerunning.`
+          : `Storage denied uploads. ${completed} locations completed, ${failed} failed, ${skipped} skipped. Apply the policy and rerun.`
+        : `Photo backup finished: ${transferredPhotos} uploaded, ${existingPhotos} already in Supabase, ${failed} locations with errors.`);
+    } finally {
+      photoTransferInProgressRef.current = false;
+      setPhotoTransferInProgress(false);
     }
   };
 
@@ -8246,6 +8531,16 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
   const mapsPhotoDownloadForPlace = mapsPhotoDownloadProgress?.placeId === String(mapsPhotoContributionPlace?.id || '')
     ? mapsPhotoDownloadProgress
     : null;
+  const photoTransferLocationCount = places.filter((place) => (
+    place?.id && String(place?.place_name || '').trim() && getLocationPhotoAssets(place).length > 0
+  )).length;
+  const bulkTaskRunning = Boolean(
+    bulkGenerationProgress?.running
+    || bulkFactCheckProgress
+    || photoAlbumCreationInProgress
+    || photoTransferInProgress
+    || qrGenerationInProgress
+  );
 
   return (
     <div className="flex flex-col h-screen bg-slate-50">
@@ -8255,8 +8550,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           <h1 className="text-sm font-black uppercase tracking-tighter text-indigo-900 hidden sm:block">
             My Journal Admin
           </h1>
-          <nav className="flex bg-slate-100 p-1 rounded-xl gap-1">
-            {['places', 'social', 'articles', 'map', 'dashboard', 'error-logs'].map(t => (
+          <nav className="flex min-w-0 max-w-full overflow-x-auto no-scrollbar bg-slate-100 p-1 rounded-xl gap-1">
+            {['places', 'social', 'articles', 'map', 'dashboard', 'automation', 'error-logs'].map(t => (
               <button
                 key={t}
                 onClick={() => {
@@ -8264,7 +8559,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   if (t === 'error-logs') void loadAdminErrorLogs(false);
                 }}
                 aria-current={activeTab === t ? 'page' : undefined}
-                className={`px-3 sm:px-4 py-1.5 rounded-lg text-[9px] sm:text-[10px] font-black uppercase transition-all flex items-center gap-2 ${activeTab === t
+                className={`shrink-0 px-3 sm:px-4 py-1.5 rounded-lg text-[9px] sm:text-[10px] font-black uppercase transition-all flex items-center gap-2 ${activeTab === t
                   ? 'bg-white text-indigo-600 shadow-sm'
                   : 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/50'
                   }`}
@@ -8276,7 +8571,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       }`}
                   />
                 )}
-                {t === 'error-logs' ? 'Error Logs' : t}
+                {t === 'error-logs' ? 'Error Logs' : t === 'automation' ? 'Automation' : t}
                 {t === 'articles' && savedReferenceArticles.length > 0 && (
                   <span className={`rounded-full px-1.5 py-0.5 text-[8px] ${activeTab === t ? 'bg-violet-100 text-violet-700' : 'bg-slate-200 text-slate-500'}`}>
                     {savedReferenceArticles.length}
@@ -8397,86 +8692,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   />
                   <span>{locationSource === 'device' ? 'Live GPS' : 'Home'}</span>
                 </button>
-
-                {/* ⚡ BULK ARTICLE GENERATOR */}
-                <button
-                  onClick={bulkGenerateArticles}
-                  disabled={Boolean(bulkFactCheckProgress || bulkGenerationProgress?.running)}
-                  className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border bg-violet-50 border-violet-200 text-violet-600 hover:bg-violet-100 active:scale-95 shadow-sm disabled:opacity-60 disabled:cursor-wait"
-                  title="Regenerate Articles for all visited locations"
-                >
-                  <Icon name="sparkles" className="w-3.5 h-3.5 text-violet-500" />
-                  <span>Articles</span>
-                </button>
-
-                <button
-                  onClick={() => {
-                    if (bulkFactCheckProgress) {
-                      bulkFactCheckStopRef.current = true;
-                      setBulkFactCheckProgress((progress) => progress
-                        ? { ...progress, stopping: true, waitingForQuota: false, waitingForRetry: false }
-                        : progress);
-                      return;
-                    }
-                    bulkFactCheckArticles();
-                  }}
-                  disabled={Boolean(bulkGenerationProgress?.running && !bulkFactCheckProgress)}
-                  className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border bg-cyan-50 border-cyan-200 text-cyan-700 hover:bg-cyan-100 active:scale-95 shadow-sm disabled:opacity-60 disabled:cursor-wait"
-                  title={bulkFactCheckProgress
-                    ? bulkFactCheckProgress.waitingForBatch
-                      ? 'Pause waiting; the Gemini Batch job continues in the background and can be resumed'
-                      : 'Stop after the current article attempt'
-                    : 'Choose whether to rebuild all completed articles or only articles not yet fact-checked'}
-                >
-                  <Icon
-                    name={bulkFactCheckProgress ? 'x' : 'shield-check'}
-                    className={`w-3.5 h-3.5 ${bulkFactCheckProgress ? 'text-rose-600' : 'text-cyan-600'}`}
-                  />
-                  <span>
-                    {bulkFactCheckProgress
-                      ? bulkFactCheckProgress.stopping
-                        ? 'Stopping…'
-                        : bulkFactCheckProgress.waitingForBatch
-                          ? 'Gemini Batch research'
-                        : bulkFactCheckProgress.waitingForQuota
-                          ? `Quota wait · retry ${bulkFactCheckProgress.retryRound}`
-                          : bulkFactCheckProgress.waitingForRetry
-                            ? `Retry ${bulkFactCheckProgress.retryRound}`
-                            : `Article ${bulkFactCheckProgress.current}/${bulkFactCheckProgress.total}`
-                      : 'Fact-check Articles'}
-                  </span>
-                </button>
-
-                {(bulkGenerationLogs.length > 0 || bulkGenerationProgress?.running) && (
-                  <button
-                    type="button"
-                    onClick={() => setBulkGenerationLogDialogOpen(true)}
-                    className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100 active:scale-95 shadow-sm"
-                    title="View errors from bulk generation and sync operations"
-                  >
-                    <Icon name="alert-circle" className="w-3.5 h-3.5 text-rose-600" />
-                    <span>{bulkGenerationLogs.length > 0 ? `Bulk errors (${bulkGenerationLogs.length})` : 'Bulk progress'}</span>
-                  </button>
-                )}
-
-                {/* GENERATE SLUGS */}
-                <button
-                  onClick={bulkGenerateSlugs}
-                  className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border bg-sky-50 border-sky-200 text-sky-600 hover:bg-sky-100 active:scale-95 shadow-sm"
-                >
-                  <Icon name="link" className="w-3.5 h-3.5 text-sky-500" />
-                  <span>Sync Slugs</span>
-                </button>
-
-                {/* YOUTUBE SYNC */}
-                <button
-                  onClick={syncYouTubeVideos}
-                  className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100 active:scale-95 shadow-sm"
-                >
-                  <Icon name="video" className="w-3.5 h-3.5 text-rose-500" />
-                  <span>Sync YouTube</span>
-                </button>
-
               </div>
 
             </div>
@@ -8752,37 +8967,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
               </select>
 
               <div className="h-6 w-[1px] bg-slate-200 mx-1"></div>
-
-              <div className="flex items-center gap-2 px-4 py-2 bg-indigo-50 border border-indigo-100 rounded-xl text-indigo-600">
-                <Icon name="sparkles" className="w-3.5 h-3.5" />
-                <span className="text-[10px] font-black uppercase tracking-widest">Verified Feed</span>
-              </div>
-
-              <div className="ml-auto flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void createSupabasePhotoAlbums()}
-                  disabled={photoAlbumCreationInProgress || !places.some((place) => place?.id && String(place?.place_name || '').trim())}
-                  className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-[9px] font-black uppercase text-sky-700 shadow-sm transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  title="Create one location-named album folder in the Supabase Photo Albums bucket for each saved location"
-                >
-                  <Icon name={photoAlbumCreationInProgress ? 'refresh-cw' : 'folder-plus'} className={`h-3.5 w-3.5 ${photoAlbumCreationInProgress ? 'animate-spin' : ''}`} />
-                  {photoAlbumCreationInProgress ? 'Creating Photo Albums…' : `Create Photo Albums (${places.filter((place) => place?.id && String(place?.place_name || '').trim()).length})`}
-                </button>
-                <span className="px-3 py-2 text-[9px] font-black uppercase tracking-wide text-slate-500">
-                  {qrCodeGeneratedCount} QR ready
-                </span>
-                <button
-                  type="button"
-                  onClick={generateMissingLocationQrs}
-                  disabled={qrGenerationInProgress || qrCodePendingCount === 0}
-                  className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-[9px] font-black uppercase text-emerald-700 shadow-sm transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  title="Generate and download QR JPGs for completed locations that do not have one yet"
-                >
-                  <Icon name={qrGenerationInProgress ? 'refresh-cw' : 'qr-code'} className={`h-3.5 w-3.5 ${qrGenerationInProgress ? 'animate-spin' : ''}`} />
-                  {qrGenerationInProgress ? 'Generating QR JPGs…' : `Generate QR JPGs (${qrCodePendingCount})`}
-                </button>
-              </div>
 
             </div>
 
@@ -10903,6 +11087,156 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         </div>
       )}
 
+      {activeTab === 'automation' && (
+        <section className="h-full w-full overflow-y-auto bg-slate-50 p-5 sm:p-8" aria-labelledby="automation-title">
+          <div className="mx-auto max-w-6xl">
+            <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 id="automation-title" className="flex items-center gap-2 text-xl font-black uppercase tracking-tight text-slate-900">
+                  <Icon name="layout-grid" className="h-5 w-5 text-indigo-600" />
+                  Automation
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">Run bulk content, sync, photo, and QR tasks from one place.</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {bulkTaskRunning && (
+                  <span className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-2 text-[9px] font-black uppercase tracking-wide text-emerald-800">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    Operation running
+                  </span>
+                )}
+                {(bulkGenerationLogs.length > 0 || bulkGenerationProgress) && (
+                  <button
+                    type="button"
+                    onClick={() => setBulkGenerationLogDialogOpen(true)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-white px-3.5 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 shadow-sm transition hover:bg-rose-50"
+                  >
+                    <Icon name="shield-alert" className="h-4 w-4" />
+                    Bulk operation details{bulkGenerationLogs.length ? ` · ${bulkGenerationLogs.length}` : ''}
+                  </button>
+                )}
+              </div>
+            </header>
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="mb-4 flex items-center gap-3 border-b border-slate-100 pb-4">
+                  <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-violet-50 text-violet-600"><Icon name="file-text" className="h-5 w-5" /></span>
+                  <div>
+                    <h3 className="text-sm font-black uppercase tracking-wide text-slate-900">Places & content</h3>
+                    <p className="mt-0.5 text-[10px] text-slate-500">Generate articles and synchronize saved location data.</p>
+                  </div>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-2xl border border-violet-100 bg-violet-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Articles</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Generate articles for completed locations.</p>
+                    <button type="button" onClick={bulkGenerateArticles} disabled={bulkTaskRunning} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-violet-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-violet-700 hover:bg-violet-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name="sparkles" className="h-3.5 w-3.5" /> Generate articles
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-cyan-100 bg-cyan-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Fact-check Articles</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Fact-check and rebuild selected completed articles.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (bulkFactCheckProgress) {
+                          bulkFactCheckStopRef.current = true;
+                          setBulkFactCheckProgress((progress) => progress
+                            ? { ...progress, stopping: true, waitingForQuota: false, waitingForRetry: false }
+                            : progress);
+                          return;
+                        }
+                        void bulkFactCheckArticles();
+                      }}
+                      disabled={Boolean(bulkGenerationProgress?.running && !bulkFactCheckProgress)}
+                      title={bulkFactCheckProgress
+                        ? bulkFactCheckProgress.waitingForBatch
+                          ? 'Pause waiting; the Gemini Batch job continues in the background and can be resumed'
+                          : 'Stop after the current article attempt'
+                        : 'Choose whether to rebuild all completed articles or only articles not yet fact-checked'}
+                      className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-cyan-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-cyan-800 hover:bg-cyan-100 disabled:cursor-wait disabled:opacity-50"
+                    >
+                      <Icon name={bulkFactCheckProgress ? 'x' : 'shield-check'} className="h-3.5 w-3.5" />
+                      {bulkFactCheckProgress
+                        ? bulkFactCheckProgress.stopping
+                          ? 'Stopping…'
+                          : bulkFactCheckProgress.waitingForBatch
+                            ? 'Gemini Batch research'
+                            : bulkFactCheckProgress.waitingForQuota
+                              ? `Quota wait · retry ${bulkFactCheckProgress.retryRound}`
+                              : bulkFactCheckProgress.waitingForRetry
+                                ? `Retry ${bulkFactCheckProgress.retryRound}`
+                                : `Article ${bulkFactCheckProgress.current}/${bulkFactCheckProgress.total}`
+                        : 'Fact-check Articles'}
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-sky-100 bg-sky-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Sync Slugs</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Create and save missing location URLs.</p>
+                    <button type="button" onClick={() => void bulkGenerateSlugs()} disabled={bulkTaskRunning} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-sky-800 hover:bg-sky-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name="share-2" className="h-3.5 w-3.5" /> Sync Slugs
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-rose-100 bg-rose-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Sync YouTube</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Import videos and run the configured indexing flow.</p>
+                    <button type="button" onClick={() => void syncYouTubeVideos()} disabled={bulkTaskRunning} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-rose-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-rose-800 hover:bg-rose-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name="video" className="h-3.5 w-3.5" /> Sync YouTube
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="mb-4 flex items-center gap-3 border-b border-slate-100 pb-4">
+                  <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600"><Icon name="image" className="h-5 w-5" /></span>
+                  <div>
+                    <h3 className="text-sm font-black uppercase tracking-wide text-slate-900">Social & media</h3>
+                    <p className="mt-0.5 text-[10px] text-slate-500">Prepare the verified feed and run image-related tasks.</p>
+                  </div>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Verified Feed</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Open the verified location feed and its social publishing tools.</p>
+                    <button type="button" onClick={() => setActiveTab('social')} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-indigo-800 hover:bg-indigo-100">
+                      <Icon name="sparkles" className="h-3.5 w-3.5" /> Open Verified Feed
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-sky-100 bg-sky-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Create Photo Albums</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Create location folders in the Supabase Photo Albums bucket.</p>
+                    <button type="button" onClick={() => void createSupabasePhotoAlbums()} disabled={bulkTaskRunning || !places.some((place) => place?.id && String(place?.place_name || '').trim())} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-sky-800 hover:bg-sky-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name={photoAlbumCreationInProgress ? 'refresh-cw' : 'folder-plus'} className={`h-3.5 w-3.5 ${photoAlbumCreationInProgress ? 'animate-spin' : ''}`} />
+                      {photoAlbumCreationInProgress ? 'Creating albums…' : `Create Photo Albums · ${places.filter((place) => place?.id && String(place?.place_name || '').trim()).length}`}
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Transfer Photos to Supabase</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Copy unique shared image URLs from each location’s album_photos array.</p>
+                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Transfers one image at a time with a delay and pauses on Google rate-limit responses." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name={photoTransferInProgress ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${photoTransferInProgress ? 'animate-spin' : ''}`} />
+                      {photoTransferInProgress ? 'Transferring photos…' : `Transfer photos · ${photoTransferLocationCount} locations`}
+                    </button>
+                  </div>
+                  <div className="rounded-2xl border border-amber-100 bg-amber-50/50 p-4">
+                    <p className="text-xs font-black text-slate-900">Generate QR JPG</p>
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Create downloadable QR images for completed locations that need one.</p>
+                    <button type="button" onClick={() => void generateMissingLocationQrs()} disabled={bulkTaskRunning || qrCodePendingCount === 0} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-amber-800 hover:bg-amber-100 disabled:cursor-wait disabled:opacity-50">
+                      <Icon name={qrGenerationInProgress ? 'refresh-cw' : 'qr-code'} className={`h-3.5 w-3.5 ${qrGenerationInProgress ? 'animate-spin' : ''}`} />
+                      {qrGenerationInProgress ? 'Generating QR JPGs…' : `Generate QR JPG · ${qrCodePendingCount} pending`}
+                    </button>
+                    <p className="mt-2 text-[9px] font-semibold text-slate-400">{qrCodeGeneratedCount} already generated</p>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+      )}
+
       {activeTab === 'error-logs' && (
         <div className="h-full w-full overflow-hidden bg-slate-50 p-3 sm:p-6">
           <section className="mx-auto flex h-full w-full max-w-7xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm" aria-labelledby="admin-error-logs-title">
@@ -11584,6 +11918,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 <p className="text-xs text-slate-500 mt-1">
                   {bulkGenerationProgress?.operation || 'Bulk operation'} · {bulkGenerationLogs.length} unresolved error{bulkGenerationLogs.length === 1 ? '' : 's'} shown.
                 </p>
+                {bulkGenerationProgress?.currentLabel && (
+                  <p className="mt-1 max-w-xl text-[10px] font-semibold text-slate-600" aria-live="polite">
+                    {bulkGenerationProgress.currentLabel}
+                  </p>
+                )}
                 {bulkGenerationProgress?.batchState && (
                   <p className="mt-1 text-[10px] font-semibold text-indigo-700">
                     Gemini Batch research: {String(bulkGenerationProgress.batchState).replace(/^JOB_STATE_|^BATCH_STATE_/, '').toLowerCase().replace(/_/g, ' ')}

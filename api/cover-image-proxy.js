@@ -50,9 +50,17 @@ async function handler(req, res) {
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(outputBuffer);
   } catch (error) {
-    const status = error.name === 'AbortError' ? 504 : 400;
+    const status = error.name === 'AbortError'
+      ? 504
+      : [429, 503].includes(Number(error.status))
+        ? Number(error.status)
+        : 400;
     console.warn('Cover image proxy rejected a request:', error.message);
-    return res.status(status).json({ error: 'Unable to fetch this image from an approved image host.' });
+    return res.status(status).json({
+      error: status === 429 || status === 503
+        ? 'The image host is temporarily limiting requests. Pause the transfer and try again later.'
+        : 'Unable to fetch this image from an approved image host.'
+    });
   }
 }
 

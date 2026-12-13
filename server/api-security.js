@@ -114,7 +114,11 @@ export async function fetchTrustedImage(value) {
         url = validateImageUrl(new URL(location, url).toString());
         continue;
       }
-      if (!response.ok) throw new Error(`Image host returned HTTP ${response.status}.`);
+      if (!response.ok) {
+        const error = new Error(`Image host returned HTTP ${response.status}.`);
+        error.status = response.status;
+        throw error;
+      }
 
       const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       const contentLength = Number(response.headers.get('content-length') || 0);
