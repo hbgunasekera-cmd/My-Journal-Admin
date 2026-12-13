@@ -68,10 +68,6 @@ const getColomboDateKey = (date = new Date()) => {
   return `${values.year}-${values.month}-${values.day}`;
 };
 
-const getColomboDayStart = (date = new Date()) => new Date(`${getColomboDateKey(date)}T00:00:00+05:30`);
-
-const getNextColomboDayStart = (date = new Date()) => new Date(getColomboDayStart(date).getTime() + 24 * 60 * 60 * 1000);
-
 const GOOGLE_PHOTO_TRANSFER_DELAY_MS = 10_000;
 
 // --- Drag and Drop Engine ---
@@ -2022,8 +2018,8 @@ function App() {
   const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
   const photoTransferInProgressRef = useRef(false);
   const coverPhotoUploadInProgressRef = useRef(false);
-  const autoPhotoAlbumSyncDayRef = useRef(null);
-  const [photoAlbumSyncDayKey, setPhotoAlbumSyncDayKey] = useState(() => getColomboDateKey());
+  const autoPhotoAlbumSyncSlotRef = useRef(null);
+  const [photoAlbumSyncNextAllowedAt, setPhotoAlbumSyncNextAllowedAt] = useState(null);
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
   const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
@@ -3268,19 +3264,6 @@ const REFRESH_INTERVAL_SECONDS = 600;
       return;
     }
 
-    const dayStart = getColomboDayStart();
-    const attemptedToday = places.find((place) => {
-      const attemptedAt = Date.parse(place?.supabase_album_sync_attempted_at || '');
-      return Number.isFinite(attemptedAt) && attemptedAt >= dayStart.getTime();
-    });
-    if (attemptedToday) {
-      if (!automatic) {
-        const attemptedName = attemptedToday.place_name || 'an album';
-        triggerToast(`Daily limit reached: ${attemptedName} already used today’s sync. Tomorrow, Admin resumes an unfinished album first.`);
-      }
-      return;
-    }
-
     candidates.sort((left, right) => {
       const leftAttempt = Date.parse(left.place?.supabase_album_sync_attempted_at || '');
       const rightAttempt = Date.parse(right.place?.supabase_album_sync_attempted_at || '');
@@ -3295,32 +3278,55 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     photoTransferInProgressRef.current = true;
     setPhotoTransferInProgress(true);
-    const attemptedAt = new Date().toISOString();
+    let attemptedAt = null;
     try {
-      const { data: claimedLocation, error: claimError } = await supabaseClient
-        .from('travel_bucket_list')
-        .update({ supabase_album_sync_attempted_at: attemptedAt })
-        .eq('id', selectedTarget.place.id)
-        .select('id')
-        .maybeSingle();
+      const { data: reservation, error: claimError } = await supabaseClient
+        .rpc('reserve_photo_album_sync', { p_location_id: selectedTarget.place.id });
       if (claimError) throw claimError;
-      if (!claimedLocation) throw new Error('Could not reserve today’s single-album sync in the database. Apply the photo album sync migration, then try again.');
+      if (!reservation?.allowed) {
+        const requestedNextAt = Date.parse(reservation?.next_allowed_at || '');
+        const safeNextAt = Number.isFinite(requestedNextAt)
+          ? Math.max(requestedNextAt, Date.now() + 5_000)
+          : null;
+        setPhotoAlbumSyncNextAllowedAt(safeNextAt ? new Date(safeNextAt).toISOString() : null);
+        if (!automatic) {
+          const nextLabel = safeNextAt
+            ? new Intl.DateTimeFormat('en-LK', {
+              timeZone: 'Asia/Colombo',
+              dateStyle: 'medium',
+              timeStyle: 'short'
+            }).format(new Date(safeNextAt))
+            : 'the next available window';
+          triggerToast(reservation?.reason === 'daily_limit'
+            ? `Daily limit reached: three albums have been started today. Next sync is available ${nextLabel} Sri Lanka time.`
+            : `Please wait two hours between album syncs. Next sync is available ${nextLabel} Sri Lanka time.`);
+        }
+        photoTransferInProgressRef.current = false;
+        setPhotoTransferInProgress(false);
+        return;
+      }
+      attemptedAt = reservation.synced_at || new Date().toISOString();
+      const nextAllowedAt = Date.parse(reservation.next_allowed_at || '');
+      setPhotoAlbumSyncNextAllowedAt(Number.isFinite(nextAllowedAt)
+        ? new Date(nextAllowedAt).toISOString()
+        : null);
     } catch (error) {
       if (String(error?.code || '') === '23505') {
-        triggerToast('Today’s album sync was already reserved in another tab or session. An unfinished album resumes tomorrow.');
+        triggerToast('Another album sync has reserved this time slot. The app will retry when the next window opens.');
       } else {
         logClientError(error, {
           errorType: 'Photo album daily sync schedule',
-          source: '/rest/v1/travel_bucket_list',
+          source: '/rest/v1/rpc/reserve_photo_album_sync',
           context: {
             task: 'google-photos-backup',
-            action: 'reserve-daily-album-sync',
+            action: 'reserve-photo-album-sync-window',
             location_id: String(selectedTarget.place.id),
             place_name: String(selectedTarget.place.place_name || ''),
-            column: 'supabase_album_sync_attempted_at'
+            daily_limit: 3,
+            minimum_interval_hours: 2
           }
         });
-        triggerToast(`Could not reserve today’s album sync: ${error?.message || error}`);
+        triggerToast(`Could not reserve the album sync window. Apply the photo album sync SQL migration, then retry: ${error?.message || error}`);
       }
       photoTransferInProgressRef.current = false;
       setPhotoTransferInProgress(false);
@@ -3382,6 +3388,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         let locationTransferred = 0;
         let locationExisting = 0;
         let currentPhotoNumber = null;
+        let currentObjectPath = `${folder}/album.json`;
         const locationSupabasePhotoUrls = [];
         let stopLocationAfterPhotoError = false;
         const getLocationSupabasePhotoUrls = () => ([
@@ -3451,13 +3458,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
               const filename = `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
               const objectPath = `${folder}/${filename}`;
+              currentObjectPath = objectPath;
               const result = await uploadObject(objectPath, imageBlob, mimeType);
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
               if (!publicUrlData?.publicUrl) throw new Error(`Could not create a public URL for ${filename}.`);
               locationSupabasePhotoUrls.push(publicUrlData.publicUrl);
 
               // Checkpoint each copied image so closing Admin mid-album still
-              // leaves enough state to resume this album on the next day.
+              // leaves enough state to resume this album in a later sync window.
               const { error: checkpointError } = await supabaseClient
                 .from('travel_bucket_list')
                 .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
@@ -3538,6 +3546,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               }
 
               const objectPath = `${folder}/Cover Photo.${extension}`;
+              currentObjectPath = objectPath;
               const result = await uploadObject(objectPath, imageBlob, mimeType);
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
               if (!publicUrlData?.publicUrl) throw new Error('Could not create a public URL for Cover Photo.');
@@ -3645,7 +3654,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 label,
                 1,
                 error,
-                'Apply the Photo Albums marker-and-image INSERT policy in Supabase, then rerun; uploaded files will be skipped.'
+                'Apply the Photo Albums Storage upload policy SQL in Supabase, then rerun; uploaded files will be skipped.'
               );
               logClientError(error, {
                 errorType: 'Supabase photo album upload policy',
@@ -3656,7 +3665,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
                   location_id: placeId,
                   place_name: String(place.place_name || ''),
                   bucket: bucketName,
-                  photo_number: currentPhotoNumber || 0
+                  photo_number: currentPhotoNumber || 0,
+                  object_path: currentObjectPath
                 }
               });
             }
@@ -3687,7 +3697,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               1,
               error,
               error?.pauseTransfer
-                ? 'This album will resume from its saved photo checkpoint on the next Colombo day.'
+                ? 'This album will resume from its saved photo checkpoint in the next allowed sync window.'
                 : 'Correct the Storage error, then rerun; uploaded files will be skipped.'
             );
             logClientError(error, {
@@ -5658,16 +5668,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
   }, [isLoggedIn, refreshAllData]);
 
   useEffect(() => {
-    const untilNextColomboDay = Math.max(1000, getNextColomboDayStart().getTime() - Date.now() + 1000);
-    const timer = window.setTimeout(() => setPhotoAlbumSyncDayKey(getColomboDateKey()), untilNextColomboDay);
-    return () => window.clearTimeout(timer);
-  }, [photoAlbumSyncDayKey]);
-
-  useEffect(() => {
     if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress || coverPhotoUploadInProgressRef.current) return;
-    if (autoPhotoAlbumSyncDayRef.current === photoAlbumSyncDayKey) return;
-
-    autoPhotoAlbumSyncDayRef.current = photoAlbumSyncDayKey;
 
     const hasPendingAlbum = places.some((place) => (
       (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
@@ -5675,8 +5676,27 @@ const REFRESH_INTERVAL_SECONDS = 600;
     ));
     if (!hasPendingAlbum) return;
 
-    void transferGooglePhotosToSupabase(places, { automatic: true });
-  }, [isLoggedIn, mapDataLoaded, places, photoAlbumSyncDayKey, bulkGenerationProgress?.running, photoTransferInProgress]);
+    const parsedNextAt = Date.parse(photoAlbumSyncNextAllowedAt || '');
+    const hasScheduledWindow = Number.isFinite(parsedNextAt);
+    const nextAt = hasScheduledWindow ? parsedNextAt : Date.now();
+    const slotKey = hasScheduledWindow ? new Date(nextAt).toISOString() : `first:${getColomboDateKey()}`;
+    if (autoPhotoAlbumSyncSlotRef.current === slotKey) return;
+
+    const delay = Math.max(0, nextAt - Date.now()) + 1_000;
+    const timer = window.setTimeout(() => {
+      if (autoPhotoAlbumSyncSlotRef.current === slotKey) return;
+      autoPhotoAlbumSyncSlotRef.current = slotKey;
+      void transferGooglePhotosToSupabase(places, { automatic: true });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [
+    isLoggedIn,
+    mapDataLoaded,
+    places,
+    photoAlbumSyncNextAllowedAt,
+    bulkGenerationProgress?.running,
+    photoTransferInProgress
+  ]);
 
   useEffect(() => {
     if (!isLoggedIn || activeTab !== 'articles') return undefined;
@@ -9542,12 +9562,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               urlsText: current
                             });
                           }}
-                          className={`inline-flex h-8 items-center justify-center gap-1 rounded-xl px-1.5 text-[7px] font-black uppercase hover:bg-white hover:shadow-sm transition-all ${p.album_photos?.length > 0 ? 'text-emerald-600' : 'text-slate-400'}`}
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded-xl hover:bg-white hover:shadow-sm transition-all ${p.album_photos?.length > 0 ? 'text-emerald-600' : 'text-slate-400'}`}
                           title="Add or submit Google Photos URLs to this location album"
                           aria-label={`Photo Album for ${p.place_name}`}
                         >
                           <Icon name="folder-plus" className="w-3.5 h-3.5" />
-                          <span>Photo Album</span>
                         </button>
 
                         {/* ACTION 2: GENERATE TRAVEL ARTICLE TRIGGER MATRIX */}
@@ -11877,8 +11896,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                   <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
                     <p className="text-xs font-black text-slate-900">Daily Photo Album Sync</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes one pending album per Colombo day. If you close Admin mid-sync, the remaining photos resume next day. Images are fetched one at a time with a 10-second pause.</p>
-                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes one pending album per Colombo day after Admin loads. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes up to three albums per Colombo day, with at least two hours between sync starts. If you close Admin mid-sync, the remaining photos resume in the next allowed window. Images are fetched one at a time with a 10-second pause.</p>
+                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes up to three albums per Colombo day, with two hours between sync starts. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
                       <Icon name={photoTransferInProgress ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${photoTransferInProgress ? 'animate-spin' : ''}`} />
                       {photoTransferInProgress ? 'Syncing album…' : `Sync next album · ${photoTransferLocationCount} queued`}
                     </button>
