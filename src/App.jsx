@@ -3018,7 +3018,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
   const normalizePhotoUrlKey = (value) => {
     try {
       const normalized = new URL(value);
+      const hostname = normalized.hostname.toLowerCase();
+      if (hostname === 'photos.fife.usercontent.google.com') {
+        normalized.hostname = 'lh3.googleusercontent.com';
+      }
       normalized.hash = '';
+      // Google Photos can serve the same image from different CDN hosts and
+      // with different requested dimensions. Those variations should still
+      // identify the same source image when matching the cover photo.
+      normalized.search = '';
       if (normalized.hostname === 'googleusercontent.com' || normalized.hostname.endsWith('.googleusercontent.com')) {
         normalized.pathname = normalized.pathname.replace(/=[^/]*$/, '');
       }
@@ -3041,7 +3049,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
   const getLocationPhotoAssets = (place) => {
     const albumPhotos = Array.isArray(place?.album_photos) ? place.album_photos : [];
-    const coverKey = normalizePhotoUrlKey(String(place?.cover_photo_url || '').trim());
+    const coverUrl = String(place?.cover_photo_url || '').trim();
+    const coverKey = normalizePhotoUrlKey(coverUrl);
     const candidates = albumPhotos.map((photo, index) => {
       const url = String(getPhotoUrlFromAlbumEntry(photo) || '').trim();
       return {
@@ -3050,7 +3059,37 @@ const REFRESH_INTERVAL_SECONDS = 600;
         photoNumber: index + 1
       };
     });
+
+    // Some records use a cover image that is not included in album_photos.
+    // Include it as a separate asset so it gets stored as "Cover Photo".
+    // Append it after the album list to keep existing source-order checkpoints
+    // aligned and avoid re-fetching already-synced gallery photos.
+    const coverAlreadyInAlbum = coverKey && candidates.some((photo) => (
+      normalizePhotoUrlKey(photo.url) === coverKey
+    ));
+    if (albumPhotos.length > 0 && coverUrl && !coverAlreadyInAlbum) {
+      candidates.push({ url: coverUrl, kind: 'cover', photoNumber: null });
+    }
     return getUniquePhotoAssets(candidates);
+  };
+
+  const getSupabasePhotoFilename = (value) => {
+    try {
+      const pathname = new URL(String(value || '')).pathname;
+      return decodeURIComponent(pathname.split('/').filter(Boolean).at(-1) || '');
+    } catch {
+      return '';
+    }
+  };
+
+  const isExpectedSupabasePhotoFile = (storedUrl, photo) => {
+    const filename = getSupabasePhotoFilename(storedUrl);
+    if (!filename) return false;
+    if (photo.kind === 'cover') return /^cover photo\.(?:jpe?g|png|webp|gif|avif)$/i.test(filename);
+
+    const expectedPrefix = `photo-${String(photo.photoNumber || '').padStart(4, '0')}.`;
+    return filename.toLowerCase().startsWith(expectedPrefix.toLowerCase())
+      && /\.(?:jpe?g|png|webp|gif|avif)$/i.test(filename);
   };
 
   const isSupabasePhotoAlbumComplete = (place) => {
@@ -3058,7 +3097,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const supabasePhotoUrls = Array.isArray(place?.supabase_album_photos) ? place.supabase_album_photos : [];
     return sourcePhotos.length > 0
       && supabasePhotoUrls.length === sourcePhotos.length
-      && supabasePhotoUrls.every((url) => /^https?:\/\//i.test(String(url || '')));
+      && sourcePhotos.every((photo, index) => (
+        /^https?:\/\//i.test(String(supabasePhotoUrls[index] || ''))
+        && isExpectedSupabasePhotoFile(supabasePhotoUrls[index], photo)
+      ));
   };
 
   const getMapsPhotoAssets = (place) => {
@@ -3352,9 +3394,13 @@ const REFRESH_INTERVAL_SECONDS = 600;
             });
 
             const savedCheckpointUrl = savedPhotoCheckpoints[photoIndex];
-            if (typeof savedCheckpointUrl === 'string' && /^https?:\/\//i.test(savedCheckpointUrl)) {
+            if (typeof savedCheckpointUrl === 'string'
+              && /^https?:\/\//i.test(savedCheckpointUrl)
+              && isExpectedSupabasePhotoFile(savedCheckpointUrl, photo)) {
               // Checkpoints are saved in source order. Skip already-copied
-              // images without making another request to Google Photos.
+              // images without making another request to Google Photos. A
+              // checkpoint with the wrong filename (especially photo-0001
+              // where Cover Photo is expected) must be repaired.
               locationSupabasePhotoUrls.push(savedCheckpointUrl);
               locationExisting += 1;
               continue;
