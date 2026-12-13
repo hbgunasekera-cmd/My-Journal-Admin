@@ -75,6 +75,7 @@ import {
   Download,
   FileText,
   FileX,
+  FolderPlus,
   Heart,
   HelpCircle,
   Home,
@@ -939,6 +940,7 @@ const Icon = React.memo(({ name, className = "w-4 h-4" }) => {
     'download': Download,
     'file-text': FileText,
     'file-x': FileX,
+    'folder-plus': FolderPlus,
     'heart': Heart,
     'home': Home,
     'image': Image,
@@ -1998,6 +2000,8 @@ function App() {
   const [mapsPhotoContributionPlace, setMapsPhotoContributionPlace] = useState(null);
   const [mapsPhotoDownloadProgress, setMapsPhotoDownloadProgress] = useState(null);
   const mapsPhotoDownloadInProgressRef = useRef(new Set());
+  const [photoAlbumCreationInProgress, setPhotoAlbumCreationInProgress] = useState(false);
+  const photoAlbumCreationInProgressRef = useRef(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
   const [adminErrorLogsTotal, setAdminErrorLogsTotal] = useState(0);
   const [adminErrorLogsHasMore, setAdminErrorLogsHasMore] = useState(false);
@@ -2960,6 +2964,105 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     // Keep the Maps contribution set compact: the cover plus at most seven gallery photos.
     return uniquePhotos.slice(0, 8);
+  };
+
+  const createSupabasePhotoAlbums = async () => {
+    const operation = 'Supabase photo album setup';
+    const bucketName = 'Photo Albums';
+    const targets = places.filter((place) => place?.id && String(place?.place_name || '').trim());
+
+    if (photoAlbumCreationInProgressRef.current) return;
+    if (!targets.length) {
+      triggerToast('No saved locations are available to create photo albums.');
+      return;
+    }
+
+    photoAlbumCreationInProgressRef.current = true;
+    setPhotoAlbumCreationInProgress(true);
+    startBulkGenerationProgress(operation, targets.length);
+
+    const getFolderBase = (place) => {
+      const name = String(place.place_name || '')
+        .trim()
+        .replace(/[\\/\u0000-\u001f\u007f]/g, '-')
+        .replace(/\s+/g, ' ')
+        .replace(/^\.+|\.+$/g, '')
+        .slice(0, 120);
+      return name || `Location ${String(place.id).slice(0, 8)}`;
+    };
+    const folderBaseCounts = new Map();
+    targets.forEach((place) => {
+      const base = getFolderBase(place);
+      const key = base.toLocaleLowerCase();
+      folderBaseCounts.set(key, (folderBaseCounts.get(key) || 0) + 1);
+    });
+    const folderNames = new Map(targets.map((place) => {
+      const base = getFolderBase(place);
+      const duplicate = folderBaseCounts.get(base.toLocaleLowerCase()) > 1;
+      const folder = duplicate ? `${base} (${String(place.id).slice(0, 8)})` : base;
+      return [String(place.id), { folder, label: duplicate ? `${base} (${String(place.id).slice(0, 8)})` : base }];
+    }));
+
+    let completed = 0;
+    let failed = 0;
+    let nextIndex = 0;
+    const workerCount = Math.min(5, targets.length);
+
+    const createNextAlbum = async () => {
+      while (nextIndex < targets.length) {
+        const place = targets[nextIndex++];
+        const placeId = String(place.id);
+        const { folder, label } = folderNames.get(placeId);
+        const markerPath = `${folder}/album.json`;
+        try {
+          const marker = {
+            location_id: placeId,
+            place_name: String(place.place_name).trim(),
+            category: String(place.category || 'Location'),
+            locality: String(place.locality || ''),
+            source: 'Google Photos location album'
+          };
+          const { error } = await supabaseClient.storage
+            .from(bucketName)
+            .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
+              contentType: 'application/json',
+              upsert: true
+            });
+          if (error) throw error;
+
+          completed += 1;
+          clearBulkGenerationErrorsForPlace(operation, label);
+        } catch (error) {
+          failed += 1;
+          recordBulkGenerationError(operation, label, 1, error, 'Check Storage bucket write access, then rerun album setup');
+          logClientError(error, {
+            errorType: 'Supabase photo album setup',
+            source: `storage/${bucketName}`,
+            context: {
+              task: 'google-photos-backup',
+              action: 'create-location-album',
+              location_id: placeId,
+              place_name: String(place.place_name || ''),
+              bucket: bucketName,
+              object_path: markerPath
+            }
+          });
+        }
+
+        updateBulkGenerationProgress({ completed, failed, current: completed + failed });
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => createNextAlbum()));
+      updateBulkGenerationProgress({ completed, failed, running: false });
+      triggerToast(failed
+        ? `Created or refreshed ${completed} of ${targets.length} albums; ${failed} failed. Details are in Bulk Operation Details.`
+        : `Created or refreshed ${completed} location albums in the Photo Albums bucket.`);
+    } finally {
+      photoAlbumCreationInProgressRef.current = false;
+      setPhotoAlbumCreationInProgress(false);
+    }
   };
 
   const downloadMapsPhotoSet = async (place) => {
@@ -8628,6 +8731,16 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
               </div>
 
               <div className="ml-auto flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void createSupabasePhotoAlbums()}
+                  disabled={photoAlbumCreationInProgress || !places.some((place) => place?.id && String(place?.place_name || '').trim())}
+                  className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-[9px] font-black uppercase text-sky-700 shadow-sm transition-colors hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="Create one location-named album folder in the Supabase Photo Albums bucket for each saved location"
+                >
+                  <Icon name={photoAlbumCreationInProgress ? 'refresh-cw' : 'folder-plus'} className={`h-3.5 w-3.5 ${photoAlbumCreationInProgress ? 'animate-spin' : ''}`} />
+                  {photoAlbumCreationInProgress ? 'Creating Photo Albums…' : `Create Photo Albums (${places.filter((place) => place?.id && String(place?.place_name || '').trim()).length})`}
+                </button>
                 <span className="px-3 py-2 text-[9px] font-black uppercase tracking-wide text-slate-500">
                   {qrCodeGeneratedCount} QR ready
                 </span>
