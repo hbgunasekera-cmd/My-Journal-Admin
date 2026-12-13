@@ -2021,6 +2021,7 @@ function App() {
   const photoAlbumCreationInProgressRef = useRef(false);
   const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
   const photoTransferInProgressRef = useRef(false);
+  const coverPhotoUploadInProgressRef = useRef(false);
   const autoPhotoAlbumSyncDayRef = useRef(null);
   const [photoAlbumSyncDayKey, setPhotoAlbumSyncDayKey] = useState(() => getColomboDateKey());
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
@@ -3049,27 +3050,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
   const getLocationPhotoAssets = (place) => {
     const albumPhotos = Array.isArray(place?.album_photos) ? place.album_photos : [];
-    const coverUrl = String(place?.cover_photo_url || '').trim();
-    const coverKey = normalizePhotoUrlKey(coverUrl);
     const candidates = albumPhotos.map((photo, index) => {
       const url = String(getPhotoUrlFromAlbumEntry(photo) || '').trim();
       return {
         url,
-        kind: coverKey && normalizePhotoUrlKey(url) === coverKey ? 'cover' : 'gallery',
+        kind: 'gallery',
         photoNumber: index + 1
       };
     });
 
-    // Some records use a cover image that is not included in album_photos.
-    // Include it as a separate asset so it gets stored as "Cover Photo".
-    // Append it after the album list to keep existing source-order checkpoints
-    // aligned and avoid re-fetching already-synced gallery photos.
-    const coverAlreadyInAlbum = coverKey && candidates.some((photo) => (
-      normalizePhotoUrlKey(photo.url) === coverKey
-    ));
-    if (albumPhotos.length > 0 && coverUrl && !coverAlreadyInAlbum) {
-      candidates.push({ url: coverUrl, kind: 'cover', photoNumber: null });
-    }
     return getUniquePhotoAssets(candidates);
   };
 
@@ -3081,6 +3070,17 @@ const REFRESH_INTERVAL_SECONDS = 600;
       return '';
     }
   };
+
+  const isSupabaseCoverPhotoUrl = (value) => /^cover photo\.(?:jpe?g|png|webp|gif|avif)$/i
+    .test(getSupabasePhotoFilename(value));
+
+  const getSupabaseCoverPhotoUrl = (value) => (
+    Array.isArray(value) ? value.find(isSupabaseCoverPhotoUrl) || null : null
+  );
+
+  const getSupabaseGalleryPhotoUrls = (value) => (
+    Array.isArray(value) ? value.filter((url) => !isSupabaseCoverPhotoUrl(url)) : []
+  );
 
   const isExpectedSupabasePhotoFile = (storedUrl, photo) => {
     const filename = getSupabasePhotoFilename(storedUrl);
@@ -3094,13 +3094,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
   const isSupabasePhotoAlbumComplete = (place) => {
     const sourcePhotos = getLocationPhotoAssets(place);
-    const supabasePhotoUrls = Array.isArray(place?.supabase_album_photos) ? place.supabase_album_photos : [];
-    return sourcePhotos.length > 0
-      && supabasePhotoUrls.length === sourcePhotos.length
+    const supabasePhotoUrls = getSupabaseGalleryPhotoUrls(place?.supabase_album_photos);
+    const galleryComplete = sourcePhotos.length === supabasePhotoUrls.length
       && sourcePhotos.every((photo, index) => (
         /^https?:\/\//i.test(String(supabasePhotoUrls[index] || ''))
         && isExpectedSupabasePhotoFile(supabasePhotoUrls[index], photo)
       ));
+    const coverSource = normalizeGooglePhotoImageUrl(place?.cover_photo_url);
+    const coverComplete = !coverSource || Boolean(getSupabaseCoverPhotoUrl(place?.supabase_album_photos));
+    return (sourcePhotos.length > 0 || Boolean(coverSource)) && galleryComplete && coverComplete;
   };
 
   const getMapsPhotoAssets = (place) => {
@@ -3245,12 +3247,18 @@ const REFRESH_INTERVAL_SECONDS = 600;
   const transferGooglePhotosToSupabase = async (requestedPlaces = places, { automatic = false } = {}) => {
     const operation = 'Google Photos backup to Supabase';
     const bucketName = 'Photo Albums';
-    if (photoTransferInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
+    if (photoTransferInProgressRef.current || coverPhotoUploadInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
 
     const candidates = requestedPlaces
       .filter((place) => place?.id && String(place?.place_name || '').trim())
-      .map((place) => ({ place, photos: getLocationPhotoAssets(place) }))
-      .filter(({ place, photos }) => photos.length > 0 && !isSupabasePhotoAlbumComplete(place));
+      .map((place) => ({
+        place,
+        photos: getLocationPhotoAssets(place),
+        coverUrl: normalizeGooglePhotoImageUrl(place?.cover_photo_url)
+      }))
+      .filter(({ place, photos, coverUrl }) => (
+        (photos.length > 0 || Boolean(coverUrl)) && !isSupabasePhotoAlbumComplete(place)
+      ));
     if (!candidates.length) {
       if (!automatic) {
         triggerToast(requestedPlaces.some((place) => isSupabasePhotoAlbumComplete(place))
@@ -3332,7 +3340,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
     setBulkGenerationLogDialogOpen(true);
 
     const folderNames = getSupabasePhotoAlbumFolders(places);
-    const totalPhotos = targets.reduce((total, target) => total + target.photos.length, 0);
+    const totalPhotos = targets.reduce((total, target) => (
+      total + target.photos.length + (target.coverUrl ? 1 : 0)
+    ), 0);
     let completed = 0;
     let failed = 0;
     let skipped = 0;
@@ -3359,11 +3369,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     const createNextTransfer = async () => {
       while (nextIndex < targets.length && !stopReason) {
-        const { place, photos } = targets[nextIndex++];
+        const { place, photos, coverUrl } = targets[nextIndex++];
         const placeId = String(place.id);
-        const savedPhotoCheckpoints = Array.isArray(place.supabase_album_photos)
-          ? place.supabase_album_photos
-          : [];
+        const savedPhotoCheckpoints = getSupabaseGalleryPhotoUrls(place.supabase_album_photos);
+        const savedCoverPhotoUrl = getSupabaseCoverPhotoUrl(place.supabase_album_photos);
+        let locationCoverPhotoUrl = savedCoverPhotoUrl;
         const { folder, label } = folderNames.get(placeId) || {
           folder: `location-${placeId.slice(0, 8).toLowerCase()}`,
           label: String(place.place_name || placeId)
@@ -3374,6 +3384,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
         let currentPhotoNumber = null;
         const locationSupabasePhotoUrls = [];
         let stopLocationAfterPhotoError = false;
+        const getLocationSupabasePhotoUrls = () => ([
+          ...locationSupabasePhotoUrls,
+          ...(locationCoverPhotoUrl ? [locationCoverPhotoUrl] : [])
+        ]);
 
         try {
           updateBulkGenerationProgress({ currentLabel: `${label} · preparing album` });
@@ -3399,8 +3413,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               && isExpectedSupabasePhotoFile(savedCheckpointUrl, photo)) {
               // Checkpoints are saved in source order. Skip already-copied
               // images without making another request to Google Photos. A
-              // checkpoint with the wrong filename (especially photo-0001
-              // where Cover Photo is expected) must be repaired.
+              // checkpoint with the wrong filename must be repaired.
               locationSupabasePhotoUrls.push(savedCheckpointUrl);
               locationExisting += 1;
               continue;
@@ -3436,9 +3449,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 throw new Error('The saved Google Photos link did not return a supported image.');
               }
 
-              const filename = photo.kind === 'cover'
-                ? `Cover Photo.${extension}`
-                : `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
+              const filename = `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
               const objectPath = `${folder}/${filename}`;
               const result = await uploadObject(objectPath, imageBlob, mimeType);
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
@@ -3449,7 +3460,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               // leaves enough state to resume this album on the next day.
               const { error: checkpointError } = await supabaseClient
                 .from('travel_bucket_list')
-                .update({ supabase_album_photos: [...locationSupabasePhotoUrls] })
+                .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
                 .eq('id', placeId);
               if (checkpointError) {
                 const checkpointFailure = new Error(
@@ -3461,7 +3472,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
               }
               setPlaces((current) => current.map((item) => (
                 String(item.id) === placeId
-                  ? { ...item, supabase_album_photos: [...locationSupabasePhotoUrls] }
+                  ? {
+                    ...item,
+                    supabase_album_photos: getLocationSupabasePhotoUrls()
+                  }
                   : item
               )));
               if (result === 'existing') locationExisting += 1;
@@ -3478,8 +3492,85 @@ const REFRESH_INTERVAL_SECONDS = 600;
               stopLocationAfterPhotoError = true;
             }
             if (stopReason || stopLocationAfterPhotoError) break;
-            if (!stopReason && photoIndex + 1 < photos.length) {
+            const coverStillNeedsTransfer = Boolean(coverUrl && !locationCoverPhotoUrl);
+            if (!stopReason && (
+              photoIndex + 1 < photos.length
+              || (photoIndex + 1 === photos.length && coverStillNeedsTransfer)
+            )) {
               await new Promise((resolve) => window.setTimeout(resolve, GOOGLE_PHOTO_TRANSFER_DELAY_MS));
+            }
+          }
+
+          // The cover is a separately submitted Google Photos URL. Keep every
+          // album_photos entry as a normal gallery image and upload this copy
+          // with its own Cover Photo filename for the client app to recognize.
+          if (!stopReason && !locationErrors.length && coverUrl && !locationCoverPhotoUrl) {
+            currentPhotoNumber = null;
+            updateBulkGenerationProgress({ currentLabel: `${label} · Cover Photo` });
+            try {
+              const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(coverUrl)}`);
+              if (!response.ok) {
+                let reason = `Google Photos cover fetch failed with HTTP ${response.status}.`;
+                try {
+                  const result = await response.json();
+                  if (result?.error) reason = result.error;
+                } catch {
+                  // Keep the HTTP status fallback for non-JSON responses.
+                }
+                const fetchError = new Error(reason);
+                fetchError.status = response.status;
+                fetchError.pauseTransfer = [429, 503].includes(response.status);
+                throw fetchError;
+              }
+
+              const imageBlob = await response.blob();
+              const mimeType = String(imageBlob.type || '').split(';')[0].toLowerCase();
+              const extension = ({
+                'image/jpeg': 'jpg',
+                'image/jpg': 'jpg',
+                'image/png': 'png',
+                'image/webp': 'webp',
+                'image/gif': 'gif',
+                'image/avif': 'avif'
+              })[mimeType];
+              if (!mimeType.startsWith('image/') || !extension || imageBlob.size === 0) {
+                throw new Error('The saved Google Photos cover URL did not return a supported image.');
+              }
+
+              const objectPath = `${folder}/Cover Photo.${extension}`;
+              const result = await uploadObject(objectPath, imageBlob, mimeType);
+              const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
+              if (!publicUrlData?.publicUrl) throw new Error('Could not create a public URL for Cover Photo.');
+              locationCoverPhotoUrl = publicUrlData.publicUrl;
+
+              const { error: checkpointError } = await supabaseClient
+                .from('travel_bucket_list')
+                .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
+                .eq('id', placeId);
+              if (checkpointError) {
+                const checkpointFailure = new Error(
+                  `Cover Photo is in Storage, but its resume checkpoint could not be saved: ${checkpointError.message || checkpointError}`
+                );
+                checkpointFailure.photoUrlListSaveError = true;
+                checkpointFailure.cause = checkpointError;
+                throw checkpointFailure;
+              }
+
+              setPlaces((current) => current.map((item) => (
+                String(item.id) === placeId
+                  ? { ...item, supabase_album_photos: getLocationSupabasePhotoUrls() }
+                  : item
+              )));
+              if (result === 'existing') locationExisting += 1;
+              else locationTransferred += 1;
+            } catch (error) {
+              if (isStoragePolicyError(error) || error?.photoUrlListSaveError) throw error;
+              if (error?.pauseTransfer) {
+                stopReason = error;
+                stopReasonType = 'google-rate-limit';
+                throw error;
+              }
+              locationErrors.push({ error, photo: { kind: 'cover' }, photoNumber: null });
             }
           }
 
@@ -3493,8 +3584,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
             failed += 1;
             const firstFailure = locationErrors[0];
             const summary = locationErrors.length === 1
-              ? `Photo ${firstFailure.photoNumber} failed: ${firstFailure.error?.message || firstFailure.error}`
-              : `${locationErrors.length} of ${photos.length} photos failed. First error: ${firstFailure.error?.message || firstFailure.error}`;
+              ? `${firstFailure.photo?.kind === 'cover' ? 'Cover Photo' : `Photo ${firstFailure.photoNumber}`} failed: ${firstFailure.error?.message || firstFailure.error}`
+              : `${locationErrors.length} of ${photos.length + (coverUrl ? 1 : 0)} photos failed. First error: ${firstFailure.error?.message || firstFailure.error}`;
             const failure = new Error(summary);
             recordBulkGenerationError(operation, label, 1, failure, 'Check the saved photo link or Storage access, then rerun; successful files will be skipped.');
             logClientError(firstFailure.error, {
@@ -3506,15 +3597,17 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 location_id: placeId,
                 place_name: String(place.place_name || ''),
                 bucket: bucketName,
-                object_path: `${folder}/${firstFailure.photo?.kind === 'cover' ? 'Cover Photo' : `photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`}`,
+                object_path: firstFailure.photo?.kind === 'cover'
+                  ? `${folder}/Cover Photo`
+                  : `${folder}/photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`,
                 failed_photo_count: locationErrors.length,
-                location_photo_count: photos.length
+                location_photo_count: photos.length + (coverUrl ? 1 : 0)
               }
             });
           } else {
             const { error: saveUrlsError } = await supabaseClient
               .from('travel_bucket_list')
-              .update({ supabase_album_photos: locationSupabasePhotoUrls })
+              .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
               .eq('id', placeId);
             if (saveUrlsError) {
               const persistenceError = new Error(
@@ -3529,9 +3622,12 @@ const REFRESH_INTERVAL_SECONDS = 600;
             existingPhotos += locationExisting;
             setPlaces((current) => current.map((item) => (
               String(item.id) === placeId
-                ? { ...item, supabase_album_photos: locationSupabasePhotoUrls }
+                ? {
+                  ...item,
+                  supabase_album_photos: getLocationSupabasePhotoUrls()
+                }
                 : item
-            )));
+              )));
             completed += 1;
             clearBulkGenerationErrorsForPlace(operation, label);
           }
@@ -3580,7 +3676,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 action: 'save-supabase-photo-urls',
                 location_id: placeId,
                 place_name: String(place.place_name || ''),
-                photo_url_count: locationSupabasePhotoUrls.length,
+                photo_url_count: getLocationSupabasePhotoUrls().length,
                 column: 'supabase_album_photos'
               }
             });
@@ -3604,7 +3700,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 place_name: String(place.place_name || ''),
                 bucket: bucketName,
                 photo_number: currentPhotoNumber || 0,
-                location_photo_count: photos.length
+                location_photo_count: photos.length + (coverUrl ? 1 : 0)
               }
             });
           }
@@ -3654,6 +3750,153 @@ const REFRESH_INTERVAL_SECONDS = 600;
     } finally {
       photoTransferInProgressRef.current = false;
       setPhotoTransferInProgress(false);
+    }
+  };
+
+  const saveLocationCoverPhoto = async (locationId, submittedUrl) => {
+    const place = places.find((item) => String(item.id) === String(locationId));
+    if (!place) {
+      triggerToast('This location is no longer available. Refresh Places and try again.');
+      return false;
+    }
+
+    const coverUrl = normalizeGooglePhotoImageUrl(submittedUrl) || String(submittedUrl || '').trim();
+    const googlePhotoUrl = normalizeGooglePhotoImageUrl(coverUrl);
+    const operation = 'Cover Photo backup to Supabase';
+    const bucketName = 'Photo Albums';
+
+    // Keep the cover source URL editable for non-Google images. Only Google
+    // Photos URLs are copied into Storage by this action.
+    if (!googlePhotoUrl) return updatePlaceField(locationId, 'cover_photo_url', coverUrl);
+
+    const taskAlreadyRunning = photoTransferInProgressRef.current
+      || coverPhotoUploadInProgressRef.current
+      || photoAlbumCreationInProgressRef.current
+      || bulkGenerationProgress?.running;
+    if (taskAlreadyRunning) {
+      const saved = await updatePlaceField(locationId, 'cover_photo_url', coverUrl);
+      if (saved) triggerToast('Cover URL saved. Submit it again after the current bulk operation finishes to copy it to Supabase.');
+      return saved;
+    }
+
+    coverPhotoUploadInProgressRef.current = true;
+    try {
+      const saved = await updatePlaceField(locationId, 'cover_photo_url', coverUrl);
+      if (!saved) return false;
+
+      startBulkGenerationProgress(operation, 1);
+      const { folder, label } = getSupabasePhotoAlbumFolders(places).get(String(locationId)) || {
+        folder: `location-${String(locationId).slice(0, 8).toLowerCase()}`,
+        label: String(place.place_name || locationId)
+      };
+
+      try {
+        updateBulkGenerationProgress({ currentLabel: `${label} · fetching cover photo` });
+        const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(googlePhotoUrl)}`);
+        if (!response.ok) {
+          let reason = `Google Photos cover fetch failed with HTTP ${response.status}.`;
+          try {
+            const result = await response.json();
+            if (result?.error) reason = result.error;
+          } catch {
+            // Keep the HTTP status fallback for non-JSON responses.
+          }
+          throw new Error(reason);
+        }
+
+        const imageBlob = await response.blob();
+        const mimeType = String(imageBlob.type || '').split(';')[0].toLowerCase();
+        const extension = ({
+          'image/jpeg': 'jpg',
+          'image/jpg': 'jpg',
+          'image/png': 'png',
+          'image/webp': 'webp',
+          'image/gif': 'gif',
+          'image/avif': 'avif'
+        })[mimeType];
+        if (!mimeType.startsWith('image/') || !extension || imageBlob.size === 0) {
+          throw new Error('The saved Google Photos cover URL did not return a supported image.');
+        }
+
+        const objectPath = `${folder}/Cover Photo.${extension}`;
+        const { error: uploadError } = await supabaseClient.storage
+          .from(bucketName)
+          .upload(objectPath, imageBlob, {
+            contentType: mimeType,
+            cacheControl: '31536000',
+            upsert: true
+          });
+        if (uploadError) throw uploadError;
+
+        const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
+        if (!publicUrlData?.publicUrl) throw new Error('Could not create a public URL for Cover Photo.');
+
+        const { data: row, error: readError } = await supabaseClient
+          .from('travel_bucket_list')
+          .select('supabase_album_photos')
+          .eq('id', locationId)
+          .maybeSingle();
+        if (readError) throw readError;
+
+        const nextPhotoUrls = [
+          ...getSupabaseGalleryPhotoUrls(row?.supabase_album_photos),
+          publicUrlData.publicUrl
+        ];
+        const { error: saveError } = await supabaseClient
+          .from('travel_bucket_list')
+          .update({ supabase_album_photos: nextPhotoUrls })
+          .eq('id', locationId);
+        if (saveError) throw saveError;
+
+        setPlaces((current) => current.map((item) => (
+          String(item.id) === String(locationId)
+            ? { ...item, cover_photo_url: coverUrl, supabase_album_photos: nextPhotoUrls }
+            : item
+        )));
+        updateBulkGenerationProgress({
+          completed: 1,
+          failed: 0,
+          current: 1,
+          currentLabel: `${label} · Cover Photo saved`
+        });
+        triggerToast(`Cover Photo uploaded to the ${label} Supabase album.`);
+        return true;
+      } catch (error) {
+        recordBulkGenerationError(
+          operation,
+          label,
+          1,
+          error,
+          'The source URL is saved in Places. Fix the Storage or URL error, then submit the cover URL again.'
+        );
+        logClientError(error, {
+          errorType: 'Google Photos cover backup to Supabase',
+          source: `storage/${bucketName}`,
+          context: {
+            task: 'google-photos-backup',
+            action: 'transfer-location-cover-photo',
+            location_id: String(locationId),
+            place_name: String(place.place_name || ''),
+            bucket: bucketName,
+            object_path: `${folder}/Cover Photo`,
+            source_url_host: (() => {
+              try { return new URL(googlePhotoUrl).hostname; } catch { return null; }
+            })()
+          }
+        });
+        updateBulkGenerationProgress({
+          completed: 0,
+          failed: 1,
+          current: 1,
+          currentLabel: `${label} · Cover Photo upload failed`
+        });
+        triggerToast(`Cover URL was saved, but its Supabase upload failed: ${error?.message || error}`);
+        return false;
+      } finally {
+        updateBulkGenerationProgress({ running: false });
+      }
+    } finally {
+      coverPhotoUploadInProgressRef.current = false;
     }
   };
 
@@ -5421,13 +5664,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
   }, [photoAlbumSyncDayKey]);
 
   useEffect(() => {
-    if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress) return;
+    if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress || coverPhotoUploadInProgressRef.current) return;
     if (autoPhotoAlbumSyncDayRef.current === photoAlbumSyncDayKey) return;
 
     autoPhotoAlbumSyncDayRef.current = photoAlbumSyncDayKey;
 
     const hasPendingAlbum = places.some((place) => (
-      getLocationPhotoAssets(place).length > 0 && !isSupabasePhotoAlbumComplete(place)
+      (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
+      && !isSupabasePhotoAlbumComplete(place)
     ));
     if (!hasPendingAlbum) return;
 
@@ -5550,22 +5794,26 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     setLocationAlbumSubmitting(true);
     try {
+      const savedCoverPhotoUrl = getSupabaseCoverPhotoUrl(place.supabase_album_photos);
+      const initialSupabasePhotoUrls = savedCoverPhotoUrl ? [savedCoverPhotoUrl] : [];
       const { error: saveError } = await supabaseClient
         .from('travel_bucket_list')
-        .update({ album_photos: photoUrls, supabase_album_photos: [] })
+        .update({ album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls })
         .eq('id', place.id);
       if (saveError) throw saveError;
 
       setPlaces((current) => current.map((item) => (
         String(item.id) === String(place.id)
-          ? { ...item, album_photos: photoUrls, supabase_album_photos: [] }
+          ? { ...item, album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls }
           : item
       )));
       void refreshAllData();
 
       setLocationAlbumEditor(null);
       if (place.status === 'done') {
-        await transferGooglePhotosToSupabase([{ ...place, album_photos: photoUrls, supabase_album_photos: [] }]);
+        await transferGooglePhotosToSupabase([
+          { ...place, album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls }
+        ]);
       } else {
         triggerToast('Photo URLs saved. Mark this location Done to queue its album for the daily Supabase sync.');
       }
@@ -5612,11 +5860,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
-  const promptForValue = (id, field, currentVal, title) => {
+  const promptForValue = async (id, field, currentVal, title) => {
     const val = prompt(`Enter ${title}:`, currentVal || '');
 
     if (val !== null) {
       let processedVal = val.trim();
+
+      if (field === 'cover_photo_url') {
+        await saveLocationCoverPhoto(id, processedVal);
+        return;
+      }
 
       // Automatically fix Google Photos internal session URLs to public CDN URLs
       if (processedVal.includes("photos.fife.usercontent.google.com")) {
@@ -8922,7 +9175,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
   const photoTransferLocationCount = places.filter((place) => (
     place?.id
     && String(place?.place_name || '').trim()
-    && getLocationPhotoAssets(place).length > 0
+    && (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
     && !isSupabasePhotoAlbumComplete(place)
   )).length;
   const bulkTaskRunning = Boolean(
@@ -9170,7 +9423,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               await notifySubscribersOnCompletion({ ...p, status: 'done' });
 
                               // A completed location with saved Google Photos URLs is backed up immediately.
-                              if (getLocationPhotoAssets(p).length > 0) {
+                              if (getLocationPhotoAssets(p).length > 0 || normalizeGooglePhotoImageUrl(p.cover_photo_url)) {
                                 await transferGooglePhotosToSupabase([{ ...p, status: 'done' }]);
                               }
                             }
