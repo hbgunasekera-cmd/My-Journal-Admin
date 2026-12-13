@@ -3374,7 +3374,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
           }
         });
         triggerToast(missingRpc
-          ? `Album sync RPC is unavailable. Apply the photo album sync SQL migration in Supabase, then retry. ${errorMessage}`
+          ? `Album sync RPC is missing from Supabase. Run 20261214000200_restore_photo_album_sync_rpc.sql in SQL Editor; a Vercel deploy alone will not create it. ${errorMessage}`
           : `Could not reserve the album sync window. ${errorMessage}`);
       }
       photoTransferInProgressRef.current = false;
