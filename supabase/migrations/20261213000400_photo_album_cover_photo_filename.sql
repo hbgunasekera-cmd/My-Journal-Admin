@@ -1,0 +1,13 @@
+-- Permit the human-readable cover filename used by new transfers while
+-- keeping previously created lowercase cover objects accessible.
+drop policy if exists "Allow Photo Albums marker uploads" on storage.objects;
+drop policy if exists "Allow Photo Albums uploads" on storage.objects;
+
+create policy "Allow Photo Albums uploads"
+on storage.objects
+for insert
+to anon
+with check (
+  bucket_id = 'Photo Albums'
+  and name ~ '^[a-z0-9][a-z0-9-]{0,119}/(album[.]json|Cover Photo[.](jpg|jpeg|png|webp|gif|avif)|cover[.](jpg|jpeg|png|webp|gif|avif)|photo-[0-9]{1,6}[.](jpg|jpeg|png|webp|gif|avif))$'
+);

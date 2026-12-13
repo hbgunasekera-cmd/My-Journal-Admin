@@ -2004,6 +2004,8 @@ function App() {
   const photoAlbumCreationInProgressRef = useRef(false);
   const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
   const photoTransferInProgressRef = useRef(false);
+  const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
+  const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
   const [adminErrorLogsTotal, setAdminErrorLogsTotal] = useState(0);
   const [adminErrorLogsHasMore, setAdminErrorLogsHasMore] = useState(false);
@@ -2943,6 +2945,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
       : photo?.url || photo?.photo_url || photo?.download_url || photo?.share_url || photo?.src || ''
   );
 
+  const parsePhotoAlbumUrls = (value) => {
+    const matches = String(value || '').match(/https?:\/\/[^\s"'<>;,]+/gi) || [];
+    return [...new Set(matches.map((url) => url.replace(/[)\].]+$/, '').trim()).filter(Boolean))];
+  };
+
   const normalizePhotoUrlKey = (value) => {
     try {
       const normalized = new URL(value);
@@ -3120,12 +3127,12 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
-  const transferGooglePhotosToSupabase = async () => {
+  const transferGooglePhotosToSupabase = async (requestedPlaces = places) => {
     const operation = 'Google Photos backup to Supabase';
     const bucketName = 'Photo Albums';
     if (photoTransferInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
 
-    const targets = places
+    const targets = requestedPlaces
       .filter((place) => place?.id && String(place?.place_name || '').trim())
       .map((place) => ({ place, photos: getLocationPhotoAssets(place) }))
       .filter(({ photos }) => photos.length > 0);
@@ -3137,6 +3144,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     photoTransferInProgressRef.current = true;
     setPhotoTransferInProgress(true);
     startBulkGenerationProgress(operation, targets.length);
+    if (requestedPlaces.length === 1) setBulkGenerationLogDialogOpen(true);
 
     const folderNames = getSupabasePhotoAlbumFolders(places);
     const totalPhotos = targets.reduce((total, target) => total + target.photos.length, 0);
@@ -3176,6 +3184,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         let locationTransferred = 0;
         let locationExisting = 0;
         let currentPhotoNumber = null;
+        const locationSupabasePhotoUrls = [];
 
         try {
           updateBulkGenerationProgress({ currentLabel: `${label} · preparing album` });
@@ -3226,9 +3235,13 @@ const REFRESH_INTERVAL_SECONDS = 600;
               }
 
               const filename = photo.kind === 'cover'
-                ? `cover.${extension}`
+                ? `Cover Photo.${extension}`
                 : `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
-              const result = await uploadObject(`${folder}/${filename}`, imageBlob, mimeType);
+              const objectPath = `${folder}/${filename}`;
+              const result = await uploadObject(objectPath, imageBlob, mimeType);
+              const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
+              if (!publicUrlData?.publicUrl) throw new Error(`Could not create a public URL for ${filename}.`);
+              locationSupabasePhotoUrls.push(publicUrlData.publicUrl);
               if (result === 'existing') locationExisting += 1;
               else locationTransferred += 1;
             } catch (error) {
@@ -3245,12 +3258,13 @@ const REFRESH_INTERVAL_SECONDS = 600;
             }
           }
 
-          transferredPhotos += locationTransferred;
-          existingPhotos += locationExisting;
-
           if (stopReason) {
+            transferredPhotos += locationTransferred;
+            existingPhotos += locationExisting;
             skipped += 1;
           } else if (locationErrors.length) {
+            transferredPhotos += locationTransferred;
+            existingPhotos += locationExisting;
             failed += 1;
             const firstFailure = locationErrors[0];
             const summary = locationErrors.length === 1
@@ -3267,12 +3281,32 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 location_id: placeId,
                 place_name: String(place.place_name || ''),
                 bucket: bucketName,
-                object_path: `${folder}/${firstFailure.photo?.kind === 'cover' ? 'cover' : `photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`}`,
+                object_path: `${folder}/${firstFailure.photo?.kind === 'cover' ? 'Cover Photo' : `photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`}`,
                 failed_photo_count: locationErrors.length,
                 location_photo_count: photos.length
               }
             });
           } else {
+            const { error: saveUrlsError } = await supabaseClient
+              .from('travel_bucket_list')
+              .update({ supabase_album_photos: locationSupabasePhotoUrls })
+              .eq('id', placeId);
+            if (saveUrlsError) {
+              const persistenceError = new Error(
+                `Photos are in Supabase, but their URL list could not be saved to travel_bucket_list.supabase_album_photos: ${saveUrlsError.message || saveUrlsError}`
+              );
+              persistenceError.photoUrlListSaveError = true;
+              persistenceError.cause = saveUrlsError;
+              throw persistenceError;
+            }
+
+            transferredPhotos += locationTransferred;
+            existingPhotos += locationExisting;
+            setPlaces((current) => current.map((item) => (
+              String(item.id) === placeId
+                ? { ...item, supabase_album_photos: locationSupabasePhotoUrls }
+                : item
+            )));
             completed += 1;
             clearBulkGenerationErrorsForPlace(operation, label);
           }
@@ -3305,6 +3339,26 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 }
               });
             }
+          } else if (error?.photoUrlListSaveError) {
+            recordBulkGenerationError(
+              operation,
+              label,
+              1,
+              error,
+              'Create the supabase_album_photos JSONB column with the supplied SQL, then rerun; uploaded files will be skipped.'
+            );
+            logClientError(error, {
+              errorType: 'Supabase photo URL list update',
+              source: '/rest/v1/travel_bucket_list',
+              context: {
+                task: 'google-photos-backup',
+                action: 'save-supabase-photo-urls',
+                location_id: placeId,
+                place_name: String(place.place_name || ''),
+                photo_url_count: locationSupabasePhotoUrls.length,
+                column: 'supabase_album_photos'
+              }
+            });
           } else {
             recordBulkGenerationError(
               operation,
@@ -5177,16 +5231,32 @@ const REFRESH_INTERVAL_SECONDS = 600;
     );
 
     // 4. Persist update to database
-    const { error } = await supabaseClient
-      .from('travel_bucket_list')
-      .update(updateData)
-      .eq('id', id);
+    let error = null;
+    try {
+      const result = await supabaseClient
+        .from('travel_bucket_list')
+        .update(updateData)
+        .eq('id', id);
+      error = result.error;
+    } catch (updateError) {
+      error = updateError;
+    }
 
     if (!error) {
       triggerToast('Updated Successfully');
       refreshAllData();
       return true;
     } else {
+      logClientError(error, {
+        errorType: 'Location database update',
+        source: '/rest/v1/travel_bucket_list',
+        context: {
+          task: 'place-update',
+          action: 'update-field',
+          location_id: String(id),
+          field
+        }
+      });
       setPlaces((prevPlaces) => prevPlaces.map((place) => {
         if (place.id !== id) return place;
         const restoredPlace = { ...place };
@@ -5196,8 +5266,65 @@ const REFRESH_INTERVAL_SECONDS = 600;
         });
         return restoredPlace;
       }));
-      triggerToast(`Update Failed: ${error.message}`);
+      triggerToast(`Update Failed: ${error?.message || error}`);
       return false;
+    }
+  };
+
+  const submitLocationPhotoAlbum = async () => {
+    if (!locationAlbumEditor || locationAlbumSubmitting) return;
+    const place = places.find((item) => String(item.id) === String(locationAlbumEditor.placeId));
+    if (!place) {
+      triggerToast('This location is no longer available. Refresh Places and try again.');
+      setLocationAlbumEditor(null);
+      return;
+    }
+
+    const photoUrls = parsePhotoAlbumUrls(locationAlbumEditor.urlsText);
+    if (photoUrls.length === 0) {
+      triggerToast('Add at least one Google Photos share URL before submitting.');
+      return;
+    }
+    const invalidPhotoUrl = photoUrls.find((url) => {
+      try {
+        const parsed = new URL(url);
+        return parsed.protocol !== 'https:'
+          || !(parsed.hostname === 'googleusercontent.com' || parsed.hostname.endsWith('.googleusercontent.com'));
+      } catch {
+        return true;
+      }
+    });
+    if (invalidPhotoUrl) {
+      triggerToast('Use HTTPS Google Photos share URLs from googleusercontent.com.');
+      return;
+    }
+
+    setLocationAlbumSubmitting(true);
+    try {
+      const saved = await updatePlaceField(place.id, 'album_photos', photoUrls);
+      if (!saved) return;
+
+      setLocationAlbumEditor(null);
+      if (place.status === 'done') {
+        await transferGooglePhotosToSupabase([{ ...place, album_photos: photoUrls }]);
+      } else {
+        triggerToast('Photo URLs saved. Mark this location Done to create its Supabase album and transfer the photos.');
+      }
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Location photo album submission',
+        source: '/places/photo-album',
+        context: {
+          task: 'google-photos-backup',
+          action: 'submit-location-photo-urls',
+          location_id: String(place.id),
+          place_name: String(place.place_name || ''),
+          photo_url_count: photoUrls.length
+        }
+      });
+      triggerToast(`Could not save the Photo Album URLs: ${error?.message || error}`);
+    } finally {
+      setLocationAlbumSubmitting(false);
     }
   };
 
@@ -8754,6 +8881,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                             />
                           )}
                           <button
+                          disabled={bulkTaskRunning}
                           onClick={async () => {
                             const updatedStatus = p.status === 'done' ? 'pending' : 'done';
 
@@ -8776,9 +8904,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                               // Proceed with standard completion broadcast (Now fully guarded against duplicate indexing calls)
                               await notifySubscribersOnCompletion({ ...p, status: 'done' });
+
+                              // A completed location with saved Google Photos URLs is backed up immediately.
+                              if (getLocationPhotoAssets(p).length > 0) {
+                                await transferGooglePhotosToSupabase([{ ...p, status: 'done' }]);
+                              }
                             }
                           }}
-                            className={`px-3 py-1 rounded-full text-[8px] font-black uppercase shadow-md transition-all active:scale-95 ${p.status === 'done' ? 'bg-emerald-500 text-white' : 'bg-white/90 text-orange-500'}`}
+                            className={`px-3 py-1 rounded-full text-[8px] font-black uppercase shadow-md transition-all active:scale-95 disabled:cursor-wait disabled:opacity-50 ${p.status === 'done' ? 'bg-emerald-500 text-white' : 'bg-white/90 text-orange-500'}`}
                           >
                             <div className="flex items-center gap-1">
                               <Icon name={p.status === 'done' ? 'check-circle' : 'circle'} className="w-2.5 h-2.5" /> {p.status}
@@ -8862,7 +8995,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       </div>
 
                       {/* Action Footer - Organized & Symmetrical */}
-                      <div className="p-3 border-t border-slate-50 bg-slate-50/50 flex items-center justify-around">
+                      <div className="p-2 border-t border-slate-50 bg-slate-50/50 flex flex-wrap items-center justify-center gap-1">
                         <button
                           onClick={() => promptForValue(p.id, 'cover_photo_url', p.cover_photo_url, 'Cover Image URL')}
                           className={`w-8 h-8 rounded-xl flex items-center justify-center hover:bg-white hover:shadow-sm transition-all ${p.cover_photo_url ? 'text-indigo-600' : 'text-slate-300'}`}
@@ -8873,19 +9006,22 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                         <button
                           onClick={() => {
-                            const current = Array.isArray(p.album_photos) ? p.album_photos.join(', ') : '';
-                            const newVal = prompt("Enter Gallery Image URLs:", current);
-                            if (newVal !== null) {
-                              const regex = /https:\/\/lh3\.googleusercontent\.com\/pw\/[^"'\s<>]+/g;
-                              const extractedLinks = newVal.match(regex);
-                              const photoArray = extractedLinks ? [...new Set(extractedLinks)] : newVal.split(',').map(s => s.trim()).filter(s => s !== "");
-                              updatePlaceField(p.id, 'album_photos', photoArray);
-                            }
+                            const current = Array.isArray(p.album_photos)
+                              ? p.album_photos.map((photo) => getPhotoUrlFromAlbumEntry(photo)).filter(Boolean).join('\n')
+                              : '';
+                            setLocationAlbumEditor({
+                              placeId: String(p.id),
+                              placeName: String(p.place_name || 'Location'),
+                              status: p.status,
+                              urlsText: current
+                            });
                           }}
-                          className={`w-8 h-8 rounded-xl flex items-center justify-center hover:bg-white hover:shadow-sm transition-all ${p.album_photos?.length > 0 ? 'text-emerald-600' : 'text-slate-300'}`}
-                          title="Manage Gallery"
+                          className={`inline-flex h-8 items-center justify-center gap-1 rounded-xl px-1.5 text-[7px] font-black uppercase hover:bg-white hover:shadow-sm transition-all ${p.album_photos?.length > 0 ? 'text-emerald-600' : 'text-slate-400'}`}
+                          title="Add or submit Google Photos URLs to this location album"
+                          aria-label={`Photo Album for ${p.place_name}`}
                         >
-                          <Icon name="layout-grid" className="w-4 h-4" />
+                          <Icon name="folder-plus" className="w-3.5 h-3.5" />
+                          <span>Photo Album</span>
                         </button>
 
                         {/* ACTION 2: GENERATE TRAVEL ARTICLE TRIGGER MATRIX */}
@@ -12056,6 +12192,79 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {locationAlbumEditor && (
+        <div
+          className="fixed inset-0 z-[6400] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="location-photo-album-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !locationAlbumSubmitting) setLocationAlbumEditor(null);
+          }}
+        >
+          <section className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl">
+            <header className="flex items-start justify-between gap-4 border-b border-slate-100 p-5 sm:p-6">
+              <div>
+                <h2 id="location-photo-album-title" className="flex items-center gap-2 text-sm font-black uppercase tracking-wide text-slate-900">
+                  <Icon name="folder-plus" className="h-4 w-4 text-emerald-600" />
+                  Photo Album · {locationAlbumEditor.placeName}
+                </h2>
+                <p className="mt-2 text-xs leading-relaxed text-slate-500">
+                  Paste the individual Google Photos share URLs, one per line. Include the cover URL here too; only URLs saved in <code className="font-bold">album_photos</code> are transferred.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLocationAlbumEditor(null)}
+                disabled={locationAlbumSubmitting}
+                className="rounded-xl p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
+                aria-label="Close Photo Album editor"
+              >
+                <Icon name="x" className="h-4 w-4" />
+              </button>
+            </header>
+
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
+              <label htmlFor="location-photo-album-urls" className="mb-2 block text-[10px] font-black uppercase tracking-wide text-slate-600">
+                Google Photos URLs
+              </label>
+              <textarea
+                id="location-photo-album-urls"
+                value={locationAlbumEditor.urlsText}
+                onChange={(event) => setLocationAlbumEditor((editor) => editor ? { ...editor, urlsText: event.target.value } : editor)}
+                disabled={locationAlbumSubmitting}
+                placeholder="https://lh3.googleusercontent.com/pw/...=w1920-h1080"
+                rows={10}
+                className="w-full resize-y rounded-2xl border border-slate-200 bg-slate-50 p-4 font-mono text-[11px] leading-relaxed text-slate-700 outline-none transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-100 disabled:opacity-60"
+              />
+              <div className="mt-3 rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 text-[10px] leading-relaxed text-emerald-900">
+                {locationAlbumEditor.status === 'done'
+                  ? 'Submitting will save the URLs, create or reuse this location’s named folder in the Photo Albums bucket, and transfer its photos. Files already present are skipped.'
+                  : 'Submitting saves these URLs. Mark the location Done to create its named Supabase album and transfer the photos automatically.'}
+              </div>
+            </div>
+
+            <footer className="flex flex-wrap justify-end gap-2 border-t border-slate-100 bg-slate-50 px-5 py-4 sm:px-6">
+              <button
+                type="button"
+                onClick={() => setLocationAlbumEditor(null)}
+                disabled={locationAlbumSubmitting}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-[9px] font-black uppercase text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >Cancel</button>
+              <button
+                type="button"
+                onClick={() => void submitLocationPhotoAlbum()}
+                disabled={locationAlbumSubmitting || bulkTaskRunning}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-[9px] font-black uppercase text-white shadow-sm hover:bg-emerald-700 disabled:cursor-wait disabled:opacity-50"
+              >
+                <Icon name={locationAlbumSubmitting ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${locationAlbumSubmitting ? 'animate-spin' : ''}`} />
+                {locationAlbumSubmitting ? 'Submitting…' : 'Submit Google Photos URLs'}
+              </button>
+            </footer>
+          </section>
         </div>
       )}
 
