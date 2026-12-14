@@ -2033,6 +2033,7 @@ function App() {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filterCategory, setFilterCategory] = useState('All');
   const [filterStatus, setFilterStatus] = useState('All');
+  const [filterPhotoAlbumSync, setFilterPhotoAlbumSync] = useState('All');
   const [sortBy, setSortBy] = useState('newest');
   const [toast, setToast] = useState({ show: false, msg: '' });
   const [bulkFactCheckProgress, setBulkFactCheckProgress] = useState(null);
@@ -5968,8 +5969,12 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       const matchesCat = filterCategory === 'All' || place.category === filterCategory;
       const matchesStatus = filterStatus === 'All' || place.status === filterStatus;
+      const photoAlbumSynced = isSupabasePhotoAlbumComplete(place);
+      const matchesPhotoAlbumSync = filterPhotoAlbumSync === 'All'
+        || (filterPhotoAlbumSync === 'synced' && photoAlbumSynced)
+        || (filterPhotoAlbumSync === 'not-synced' && !photoAlbumSynced);
 
-      return matchesSearch && matchesCat && matchesStatus;
+      return matchesSearch && matchesCat && matchesStatus && matchesPhotoAlbumSync;
     });
 
     // Cache distance calculations once per place instead of repeating trigonometry
@@ -5995,7 +6000,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       return new Date(b.created_at || 0) - new Date(a.created_at || 0);
     });
 
-  }, [places, debouncedSearch, filterCategory, filterStatus, sortBy, sortCenter]);
+  }, [places, debouncedSearch, filterCategory, filterStatus, filterPhotoAlbumSync, sortBy, sortCenter]);
 
   const deleteLocation = async (id, name) => {
     if (confirm(`Are you sure you want to delete "${name}"?`)) {
@@ -9379,6 +9384,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 <option value="done">Completed</option>
               </select>
 
+              <select
+                value={filterPhotoAlbumSync}
+                onChange={(e) => setFilterPhotoAlbumSync(e.target.value)}
+                aria-label="Filter by photo album sync status"
+                className="px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-[10px] font-bold uppercase outline-none cursor-pointer hover:bg-slate-100"
+              >
+                <option value="All">All Photo Sync</option>
+                <option value="synced">Album Synced</option>
+                <option value="not-synced">Not Fully Synced</option>
+              </select>
+
               <div className="h-6 w-[1px] bg-slate-200 mx-1"></div>
 
               <select
@@ -9389,23 +9405,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 <option value="newest">Newest First</option>
                 <option value="distance">Nearest First</option>
               </select>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {/* LOCATION SOURCE TOGGLE */}
-                <button
-                  onClick={() => setLocationSource(prev => prev === 'device' ? 'home' : 'device')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all border active:scale-95 shadow-sm ${locationSource === 'device'
-                    ? 'bg-blue-50 border-blue-200 text-blue-600 hover:bg-blue-100'
-                    : 'bg-amber-50 border-amber-200 text-amber-600 hover:bg-amber-100'
-                    }`}
-                >
-                  <Icon
-                    name={locationSource === 'device' ? 'navigation-2' : 'home'}
-                    className={`w-3.5 h-3.5 ${locationSource === 'device' ? 'text-blue-500' : 'text-amber-500'}`}
-                  />
-                  <span>{locationSource === 'device' ? 'Live GPS' : 'Home'}</span>
-                </button>
-              </div>
 
             </div>
 
@@ -10171,6 +10170,22 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           {/* MAP CONTAINER - Top on Mobile (40%), Right on Desktop */}
           <section className="w-full flex-[0.4] md:flex-1 relative bg-slate-100 order-1 md:order-2 min-h-[300px]">
             <div id="map-container" className="w-full h-full"></div>
+            <button
+              type="button"
+              onClick={() => setLocationSource(prev => prev === 'device' ? 'home' : 'device')}
+              className={`absolute right-3 top-3 z-[1000] flex items-center gap-2 rounded-xl border px-4 py-2 text-[10px] font-black uppercase shadow-sm transition-all active:scale-95 ${locationSource === 'device'
+                ? 'border-blue-200 bg-blue-50 text-blue-600 hover:bg-blue-100'
+                : 'border-amber-200 bg-amber-50 text-amber-600 hover:bg-amber-100'
+                }`}
+              title={locationSource === 'device' ? 'Using live GPS location' : 'Using home location'}
+              aria-label={locationSource === 'device' ? 'Switch to home location' : 'Switch to live GPS'}
+            >
+              <Icon
+                name={locationSource === 'device' ? 'navigation-2' : 'home'}
+                className={`h-3.5 w-3.5 ${locationSource === 'device' ? 'text-blue-500' : 'text-amber-500'}`}
+              />
+              <span>{locationSource === 'device' ? 'Live GPS' : 'Home'}</span>
+            </button>
             {seasonGuideProgress.total > 0 && (
           <div className="absolute left-3 top-3 z-[1000] w-[min(340px,calc(100%-24px))] rounded-xl border border-indigo-100 bg-white/95 p-3 shadow-lg backdrop-blur-sm">
               <div className="flex items-center justify-between gap-3">
