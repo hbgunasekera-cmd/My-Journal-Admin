@@ -102,6 +102,36 @@ const describeDatabaseError = (error) => {
 };
 
 const GOOGLE_PHOTO_TRANSFER_DELAY_MS = 10_000;
+const STORAGE_UPLOAD_RETRY_LIMIT = 3;
+const TRANSIENT_STORAGE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 520, 522, 524]);
+const getStorageHttpStatus = (error) => {
+  const directStatus = Number(error?.statusCode || error?.status || error?.response?.status);
+  if (Number.isFinite(directStatus) && directStatus > 0) return directStatus;
+  const message = String(error?.message || error || '');
+  const match = message.match(/\b(?:HTTP\s*)?(408|425|429|500|502|503|504|520|522|524)\b/i);
+  return match ? Number(match[1]) : null;
+};
+const retryStorageUpload = async (uploadRequest, onRetry) => {
+  for (let attempt = 0; attempt <= STORAGE_UPLOAD_RETRY_LIMIT; attempt += 1) {
+    try {
+      const result = await uploadRequest();
+      if (result?.error) throw result.error;
+      return result;
+    } catch (error) {
+      const status = getStorageHttpStatus(error);
+      const canRetry = TRANSIENT_STORAGE_HTTP_STATUSES.has(status)
+        && attempt < STORAGE_UPLOAD_RETRY_LIMIT;
+      if (!canRetry) throw error;
+
+      // Retry the same in-memory blob. Do not fetch the Google Photos URL
+      // again, so transient Storage failures do not increase Google traffic.
+      const delayMs = Math.min(30_000, 3_000 * (2 ** attempt));
+      onRetry?.({ attempt: attempt + 1, delayMs, error, status });
+      await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+    }
+  }
+  throw new Error('Storage upload retry limit was reached.');
+};
 const createGooglePhotoProxyUrl = (imageUrl, { locationId, photoNumber, photoKind }) => {
   const params = new URLSearchParams({ url: imageUrl });
   params.set('task', 'google-photos-backup');
@@ -3212,13 +3242,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
             locality: String(place.locality || ''),
             source: 'Google Photos location album'
           };
-          const { error } = await supabaseClient.storage
-            .from(bucketName)
-            .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
-              contentType: 'application/json',
-              upsert: false
-            });
-          if (error) {
+          try {
+            await retryStorageUpload(() => supabaseClient.storage
+              .from(bucketName)
+              .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
+                contentType: 'application/json',
+                upsert: false
+              }), ({ attempt, delayMs, status }) => updateBulkGenerationProgress({
+                currentLabel: `${label} · temporary Storage error ${status}; retry ${attempt}/${STORAGE_UPLOAD_RETRY_LIMIT} in ${Math.ceil(delayMs / 1000)}s`
+              }));
+          } catch (error) {
             const isExistingMarker = Number(error.statusCode) === 409
               || error.error === 'Duplicate'
               || /already exists|duplicate/i.test(String(error.message || ''));
@@ -3456,13 +3489,22 @@ const REFRESH_INTERVAL_SECONDS = 600;
       || /already exists|duplicate/i.test(String(error?.message || ''));
     const isStoragePolicyError = (error) => /row-level security|rls policy|new row violates/i
       .test(String(error?.message || ''));
-    const uploadObject = async (path, body, contentType) => {
-      const { error } = await supabaseClient.storage
-        .from(bucketName)
-        .upload(path, body, { contentType, cacheControl: '31536000', upsert: false });
-      if (!error) return 'uploaded';
-      if (isDuplicateObject(error)) return 'existing';
-      throw error;
+    const uploadObject = async (path, body, contentType, label) => {
+      try {
+        await retryStorageUpload(() => supabaseClient.storage
+          .from(bucketName)
+          .upload(path, body, { contentType, cacheControl: '31536000', upsert: false }),
+        ({ attempt, delayMs, status }) => updateBulkGenerationProgress({
+          currentLabel: `${label} · temporary Storage error ${status}; retry ${attempt}/${STORAGE_UPLOAD_RETRY_LIMIT} in ${Math.ceil(delayMs / 1000)}s`
+        }));
+        return 'uploaded';
+      } catch (error) {
+        // A request can reach Storage successfully while its response is lost
+        // at the edge. The deterministic object path makes a duplicate on
+        // retry equivalent to a successful upload.
+        if (isDuplicateObject(error)) return 'existing';
+        throw error;
+      }
     };
 
     const createNextTransfer = async () => {
@@ -3497,7 +3539,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
             locality: String(place.locality || ''),
             source: 'Google Photos backup'
           };
-          await uploadObject(`${folder}/album.json`, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), 'application/json');
+          await uploadObject(`${folder}/album.json`, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), 'application/json', label);
 
           for (let photoIndex = 0; photoIndex < photos.length && !stopReason; photoIndex += 1) {
             const photo = photos[photoIndex];
@@ -3557,7 +3599,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               const filename = `photo-${String(photo.photoNumber || photoIndex + 1).padStart(4, '0')}.${extension}`;
               const objectPath = `${folder}/${filename}`;
               currentObjectPath = objectPath;
-              const result = await uploadObject(objectPath, imageBlob, mimeType);
+              const result = await uploadObject(objectPath, imageBlob, mimeType, label);
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
               if (!publicUrlData?.publicUrl) throw new Error(`Could not create a public URL for ${filename}.`);
               locationSupabasePhotoUrls.push(publicUrlData.publicUrl);
@@ -3651,7 +3693,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
               const objectPath = `${folder}/Cover Photo.${extension}`;
               currentObjectPath = objectPath;
-              const result = await uploadObject(objectPath, imageBlob, mimeType);
+              const result = await uploadObject(objectPath, imageBlob, mimeType, label);
               const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
               if (!publicUrlData?.publicUrl) throw new Error('Could not create a public URL for Cover Photo.');
               locationCoverPhotoUrl = publicUrlData.publicUrl;
@@ -3937,14 +3979,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
         }
 
         const objectPath = `${folder}/Cover Photo.${extension}`;
-        const { error: uploadError } = await supabaseClient.storage
+        await retryStorageUpload(() => supabaseClient.storage
           .from(bucketName)
           .upload(objectPath, imageBlob, {
             contentType: mimeType,
             cacheControl: '31536000',
             upsert: true
-          });
-        if (uploadError) throw uploadError;
+          }), ({ attempt, delayMs, status }) => updateBulkGenerationProgress({
+            currentLabel: `${label} · temporary Storage error ${status}; retry ${attempt}/${STORAGE_UPLOAD_RETRY_LIMIT} in ${Math.ceil(delayMs / 1000)}s`
+          }));
 
         const { data: publicUrlData } = supabaseClient.storage.from(bucketName).getPublicUrl(objectPath);
         if (!publicUrlData?.publicUrl) throw new Error('Could not create a public URL for Cover Photo.');
