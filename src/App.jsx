@@ -102,6 +102,14 @@ const describeDatabaseError = (error) => {
 };
 
 const GOOGLE_PHOTO_TRANSFER_DELAY_MS = 10_000;
+const createGooglePhotoProxyUrl = (imageUrl, { locationId, photoNumber, photoKind }) => {
+  const params = new URLSearchParams({ url: imageUrl });
+  params.set('task', 'google-photos-backup');
+  if (locationId) params.set('location_id', String(locationId));
+  if (Number.isInteger(photoNumber)) params.set('photo_number', String(photoNumber));
+  if (photoKind) params.set('photo_kind', photoKind);
+  return `/api/cover-image-proxy?${params.toString()}`;
+};
 
 // --- Drag and Drop Engine ---
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
@@ -2054,6 +2062,8 @@ function App() {
   const coverPhotoUploadInProgressRef = useRef(false);
   const autoPhotoAlbumSyncSlotRef = useRef(null);
   const [photoAlbumSyncNextAllowedAt, setPhotoAlbumSyncNextAllowedAt] = useState(null);
+  const [photoAlbumSyncStatus, setPhotoAlbumSyncStatus] = useState(null);
+  const [photoAlbumSyncStatusError, setPhotoAlbumSyncStatusError] = useState('');
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
   const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
@@ -2083,10 +2093,10 @@ function App() {
     setBulkGenerationLogs([]);
     setBulkGenerationLogDialogOpen(false);
   };
-  const startBulkGenerationProgress = (operation, total) => {
+  const startBulkGenerationProgress = (operation, total, { openDetails = true } = {}) => {
     resetBulkGenerationLogs();
     setBulkGenerationProgress({ operation, completed: 0, failed: 0, total, running: true });
-    setBulkGenerationLogDialogOpen(true);
+    setBulkGenerationLogDialogOpen(openDetails);
   };
   const updateBulkGenerationProgress = (progress) => {
     setBulkGenerationProgress((currentProgress) => currentProgress
@@ -3332,8 +3342,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
             }).format(new Date(safeNextAt))
             : 'the next available window';
           triggerToast(reservation?.reason === 'daily_limit'
-            ? `Daily limit reached: three albums have been started today. Next sync is available ${nextLabel} Sri Lanka time.`
-            : `Please wait two hours between album syncs. Next sync is available ${nextLabel} Sri Lanka time.`);
+            ? `Daily limit reached: six albums have been started today. Next sync is available ${nextLabel} Sri Lanka time.`
+            : `Please wait one hour between album syncs. Next sync is available ${nextLabel} Sri Lanka time.`);
         }
         photoTransferInProgressRef.current = false;
         setPhotoTransferInProgress(false);
@@ -3344,6 +3354,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
       setPhotoAlbumSyncNextAllowedAt(Number.isFinite(nextAllowedAt)
         ? new Date(nextAllowedAt).toISOString()
         : null);
+      setPhotoAlbumSyncStatus((currentStatus) => ({
+        ...(currentStatus || {}),
+        last_sync_at: attemptedAt,
+        last_location_id: selectedTarget.place.id,
+        daily_count: reservation.daily_count,
+        daily_limit: reservation.daily_limit || 6,
+        minimum_interval_hours: reservation.minimum_interval_hours || 1,
+        next_allowed_at: Number.isFinite(nextAllowedAt) ? new Date(nextAllowedAt).toISOString() : null
+      }));
     } catch (error) {
       if (String(error?.code || '') === '23505') {
         triggerToast('Another album sync has reserved this time slot. The app will retry when the next window opens.');
@@ -3365,8 +3384,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
             action: 'reserve-photo-album-sync-window',
             location_id: String(selectedTarget.place.id),
             place_name: String(selectedTarget.place.place_name || ''),
-            daily_limit: 3,
-            minimum_interval_hours: 2,
+            daily_limit: 6,
+            minimum_interval_hours: 1,
             backend_error_code: rpcError.code || null,
             backend_error_message: rpcError.message || null,
             backend_error_details: rpcError.details || null,
@@ -3375,7 +3394,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
           }
         });
         triggerToast(missingRpc
-          ? `Album sync RPC is missing from Supabase. Run 20261214000200_restore_photo_album_sync_rpc.sql in SQL Editor; a Vercel deploy alone will not create it. ${errorMessage}`
+          ? `Album sync RPC is missing from Supabase. Run 20261214000500_photo_album_sync_pacing.sql in SQL Editor; a Vercel deploy alone will not create it. ${errorMessage}`
           : `Could not reserve the album sync window. ${errorMessage}`);
       }
       photoTransferInProgressRef.current = false;
@@ -3392,8 +3411,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         ? { ...place, supabase_album_sync_attempted_at: attemptedAt }
         : place
     )));
-    startBulkGenerationProgress(operation, 1);
-    setBulkGenerationLogDialogOpen(true);
+    startBulkGenerationProgress(operation, 1, { openDetails: false });
 
     const folderNames = getSupabasePhotoAlbumFolders(places);
     const totalPhotos = targets.reduce((total, target) => (
@@ -3477,18 +3495,24 @@ const REFRESH_INTERVAL_SECONDS = 600;
             }
 
             try {
-              const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(photo.url)}`);
+              const response = await fetch(createGooglePhotoProxyUrl(photo.url, {
+                locationId: placeId,
+                photoNumber: currentPhotoNumber,
+                photoKind: 'gallery'
+              }));
               if (!response.ok) {
                 let reason = `Google Photos image fetch failed with HTTP ${response.status}.`;
+                let proxyResult = null;
                 try {
-                  const result = await response.json();
-                  if (result?.error) reason = result.error;
+                  proxyResult = await response.json();
+                  if (proxyResult?.error) reason = proxyResult.error;
                 } catch {
                   // Keep the HTTP status fallback for non-JSON responses.
                 }
                 const fetchError = new Error(reason);
                 fetchError.status = response.status;
-                fetchError.pauseTransfer = [429, 503].includes(response.status);
+                fetchError.pauseTransfer = [403, 429, 502, 503, 504, 509].includes(response.status);
+                fetchError.backendLogged = proxyResult?.backend_logged === true;
                 throw fetchError;
               }
 
@@ -3566,18 +3590,24 @@ const REFRESH_INTERVAL_SECONDS = 600;
             currentPhotoNumber = null;
             updateBulkGenerationProgress({ currentLabel: `${label} · Cover Photo` });
             try {
-              const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(coverUrl)}`);
+              const response = await fetch(createGooglePhotoProxyUrl(coverUrl, {
+                locationId: placeId,
+                photoNumber: 0,
+                photoKind: 'cover'
+              }));
               if (!response.ok) {
                 let reason = `Google Photos cover fetch failed with HTTP ${response.status}.`;
+                let proxyResult = null;
                 try {
-                  const result = await response.json();
-                  if (result?.error) reason = result.error;
+                  proxyResult = await response.json();
+                  if (proxyResult?.error) reason = proxyResult.error;
                 } catch {
                   // Keep the HTTP status fallback for non-JSON responses.
                 }
                 const fetchError = new Error(reason);
                 fetchError.status = response.status;
-                fetchError.pauseTransfer = [429, 503].includes(response.status);
+                fetchError.pauseTransfer = [403, 429, 502, 503, 504, 509].includes(response.status);
+                fetchError.backendLogged = proxyResult?.backend_logged === true;
                 throw fetchError;
               }
 
@@ -3647,22 +3677,24 @@ const REFRESH_INTERVAL_SECONDS = 600;
               : `${locationErrors.length} of ${photos.length + (coverUrl ? 1 : 0)} photos failed. First error: ${firstFailure.error?.message || firstFailure.error}`;
             const failure = new Error(summary);
             recordBulkGenerationError(operation, label, 1, failure, 'Check the saved photo link or Storage access, then rerun; successful files will be skipped.');
-            logClientError(firstFailure.error, {
-              errorType: 'Google Photos backup to Supabase',
-              source: `storage/${bucketName}`,
-              context: {
-                task: 'google-photos-backup',
-                action: 'transfer-location-photos',
-                location_id: placeId,
-                place_name: String(place.place_name || ''),
-                bucket: bucketName,
-                object_path: firstFailure.photo?.kind === 'cover'
-                  ? `${folder}/Cover Photo`
-                  : `${folder}/photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`,
-                failed_photo_count: locationErrors.length,
-                location_photo_count: photos.length + (coverUrl ? 1 : 0)
-              }
-            });
+            if (!firstFailure.error?.backendLogged) {
+              logClientError(firstFailure.error, {
+                errorType: 'Google Photos backup to Supabase',
+                source: `storage/${bucketName}`,
+                context: {
+                  task: 'google-photos-backup',
+                  action: 'transfer-location-photos',
+                  location_id: placeId,
+                  place_name: String(place.place_name || ''),
+                  bucket: bucketName,
+                  object_path: firstFailure.photo?.kind === 'cover'
+                    ? `${folder}/Cover Photo`
+                    : `${folder}/photo-${String(firstFailure.photo?.photoNumber || firstFailure.photoNumber).padStart(4, '0')}`,
+                  failed_photo_count: locationErrors.length,
+                  location_photo_count: photos.length + (coverUrl ? 1 : 0)
+                }
+              });
+            }
           } else {
             const { error: saveUrlsError } = await supabaseClient
               .from('travel_bucket_list')
@@ -3750,19 +3782,21 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 ? 'This album will resume from its saved photo checkpoint in the next allowed sync window.'
                 : 'Correct the Storage error, then rerun; uploaded files will be skipped.'
             );
-            logClientError(error, {
-              errorType: error?.pauseTransfer ? 'Google Photos source rate limit' : 'Google Photos backup to Supabase',
-              source: `storage/${bucketName}`,
-              context: {
-                task: 'google-photos-backup',
-                action: 'transfer-location-photos',
-                location_id: placeId,
-                place_name: String(place.place_name || ''),
-                bucket: bucketName,
-                photo_number: currentPhotoNumber || 0,
-                location_photo_count: photos.length + (coverUrl ? 1 : 0)
-              }
-            });
+            if (!error?.backendLogged) {
+              logClientError(error, {
+                errorType: error?.pauseTransfer ? 'Google Photos source interruption' : 'Google Photos backup to Supabase',
+                source: `storage/${bucketName}`,
+                context: {
+                  task: 'google-photos-backup',
+                  action: 'transfer-location-photos',
+                  location_id: placeId,
+                  place_name: String(place.place_name || ''),
+                  bucket: bucketName,
+                  photo_number: currentPhotoNumber || 0,
+                  location_photo_count: photos.length + (coverUrl ? 1 : 0)
+                }
+              });
+            }
           }
         }
 
@@ -3792,7 +3826,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         stopped: Boolean(stopReason),
         stopLabel: stopReason
           ? stopReasonType === 'google-rate-limit'
-            ? 'Paused: Google image host is limiting requests'
+          ? 'Paused: Google image host is limiting or interrupting requests'
             : 'Stopped: Storage permission denied'
           : '',
         currentLabel: stopReason
@@ -5716,6 +5750,34 @@ const REFRESH_INTERVAL_SECONDS = 600;
       autocompleteInstanceRef.current = null;
     };
   }, [isLoggedIn, refreshAllData]);
+
+  useEffect(() => {
+    if (!isLoggedIn || activeTab !== 'automation' || !mapDataLoaded) return undefined;
+    let isCurrent = true;
+    const loadPhotoAlbumSyncStatus = async () => {
+      const { data, error } = await supabaseClient.rpc('get_photo_album_sync_status');
+      if (!isCurrent) return;
+      if (error) {
+        setPhotoAlbumSyncStatusError(error.message || 'Could not load the saved photo sync status.');
+        logClientError(error, {
+          errorType: 'Photo album sync status',
+          source: '/rest/v1/rpc/get_photo_album_sync_status',
+          context: { task: 'google-photos-backup', action: 'load-sync-status' }
+        });
+        return;
+      }
+
+      const status = data && typeof data === 'object' ? data : {};
+      setPhotoAlbumSyncStatus(status);
+      setPhotoAlbumSyncStatusError('');
+      const parsedNextAt = Date.parse(status.next_allowed_at || '');
+      setPhotoAlbumSyncNextAllowedAt(Number.isFinite(parsedNextAt)
+        ? new Date(parsedNextAt).toISOString()
+        : null);
+    };
+    void loadPhotoAlbumSyncStatus();
+    return () => { isCurrent = false; };
+  }, [isLoggedIn, activeTab, mapDataLoaded]);
 
   useEffect(() => {
     if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress || coverPhotoUploadInProgressRef.current) return;
@@ -9252,6 +9314,50 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     && (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
     && !isSupabasePhotoAlbumComplete(place)
   )).length;
+  const photoAlbumSyncLastPlace = places.find((place) => (
+    String(place?.id || '') === String(photoAlbumSyncStatus?.last_location_id || '')
+  )) || null;
+  const photoAlbumSyncLastPlaceSourcePhotos = photoAlbumSyncLastPlace
+    ? getLocationPhotoAssets(photoAlbumSyncLastPlace)
+    : [];
+  const photoAlbumSyncLastPlaceGalleryUrls = photoAlbumSyncLastPlace
+    ? getSupabaseGalleryPhotoUrls(photoAlbumSyncLastPlace.supabase_album_photos)
+    : [];
+  const photoAlbumSyncLastPlaceCoverSource = photoAlbumSyncLastPlace
+    ? normalizeGooglePhotoImageUrl(photoAlbumSyncLastPlace.cover_photo_url)
+    : null;
+  const photoAlbumSyncLastPlaceCoverUrl = photoAlbumSyncLastPlace
+    ? getSupabaseCoverPhotoUrl(photoAlbumSyncLastPlace.supabase_album_photos)
+    : null;
+  const photoAlbumSyncUploadedCount = photoAlbumSyncLastPlaceSourcePhotos.filter((photo, index) => (
+    isExpectedSupabasePhotoFile(photoAlbumSyncLastPlaceGalleryUrls[index], photo)
+  )).length + (photoAlbumSyncLastPlaceCoverUrl ? 1 : 0);
+  const photoAlbumSyncTotalCount = photoAlbumSyncLastPlaceSourcePhotos.length
+    + (photoAlbumSyncLastPlaceCoverSource ? 1 : 0);
+  const photoAlbumSyncPercent = photoAlbumSyncTotalCount > 0
+    ? Math.min(100, Math.round((photoAlbumSyncUploadedCount / photoAlbumSyncTotalCount) * 100))
+    : 0;
+  const photoAlbumSyncLastPlaceComplete = photoAlbumSyncLastPlace
+    ? isSupabasePhotoAlbumComplete(photoAlbumSyncLastPlace)
+    : false;
+  const photoAlbumSyncNextAt = Date.parse(photoAlbumSyncStatus?.next_allowed_at || photoAlbumSyncNextAllowedAt || '');
+  const photoAlbumSyncNextAtLabel = Number.isFinite(photoAlbumSyncNextAt) && photoAlbumSyncNextAt > Date.now()
+    ? new Intl.DateTimeFormat('en-LK', {
+      timeZone: 'Asia/Colombo',
+      dateStyle: 'medium',
+      timeStyle: 'short'
+    }).format(new Date(photoAlbumSyncNextAt))
+    : 'Available now';
+  const photoAlbumSyncLastAt = Date.parse(photoAlbumSyncStatus?.last_sync_at || '');
+  const photoAlbumSyncLastAtLabel = Number.isFinite(photoAlbumSyncLastAt)
+    ? new Intl.DateTimeFormat('en-LK', {
+      timeZone: 'Asia/Colombo',
+      dateStyle: 'medium',
+      timeStyle: 'short'
+    }).format(new Date(photoAlbumSyncLastAt))
+    : 'No album started yet';
+  const photoAlbumSyncIsRunning = photoTransferInProgress
+    && bulkGenerationProgress?.operation === 'Google Photos backup to Supabase';
   const bulkTaskRunning = Boolean(
     bulkGenerationProgress?.running
     || bulkFactCheckProgress
@@ -11863,6 +11969,84 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
               </div>
             </header>
 
+            <section className="mb-5 rounded-3xl border border-emerald-200 bg-white p-5 shadow-sm" aria-labelledby="photo-album-sync-status-title">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <h3 id="photo-album-sync-status-title" className="flex items-center gap-2 text-sm font-black uppercase tracking-wide text-slate-900">
+                    <Icon name="image" className="h-4 w-4 text-emerald-600" />
+                    Google Photos → Supabase sync
+                  </h3>
+                  <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
+                    Progress is checkpointed in Supabase. If Admin closes during a transfer, the next open can resume the unfinished album.
+                  </p>
+                </div>
+                <span className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-3 py-1.5 text-[9px] font-black uppercase tracking-wide ${photoAlbumSyncStatusError
+                  ? 'border-rose-200 bg-rose-50 text-rose-700'
+                  : photoAlbumSyncIsRunning
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : photoAlbumSyncLastPlaceComplete
+                      ? 'border-green-200 bg-green-50 text-green-700'
+                      : photoAlbumSyncLastPlace
+                        ? 'border-amber-200 bg-amber-50 text-amber-700'
+                        : 'border-slate-200 bg-slate-50 text-slate-500'
+                  }`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${photoAlbumSyncStatusError
+                    ? 'bg-rose-500'
+                    : photoAlbumSyncIsRunning
+                      ? 'animate-pulse bg-emerald-500'
+                      : photoAlbumSyncLastPlaceComplete
+                        ? 'bg-green-500'
+                        : photoAlbumSyncLastPlace
+                          ? 'bg-amber-500'
+                          : 'bg-slate-400'
+                  }`} />
+                  {photoAlbumSyncStatusError
+                    ? 'Status unavailable'
+                    : photoAlbumSyncIsRunning
+                      ? 'Syncing now'
+                      : photoAlbumSyncLastPlaceComplete
+                        ? 'Last album complete'
+                        : photoAlbumSyncLastPlace
+                          ? 'Paused · can resume'
+                          : 'Waiting for first sync'}
+                </span>
+              </div>
+
+              {photoAlbumSyncStatusError ? (
+                <p className="mt-4 rounded-xl bg-rose-50 px-3 py-2 text-[10px] leading-relaxed text-rose-700">
+                  {photoAlbumSyncStatusError} Apply <code>20261214000500_photo_album_sync_pacing.sql</code> in Supabase SQL Editor to enable saved status.
+                </p>
+              ) : (
+                <>
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                    <p className="font-bold text-slate-700">
+                      {photoAlbumSyncLastPlace
+                        ? `${photoAlbumSyncLastPlace.place_name} · ${photoAlbumSyncUploadedCount}/${photoAlbumSyncTotalCount} photos`
+                        : `${photoTransferLocationCount} albums waiting`}
+                    </p>
+                    <p className="text-slate-500">
+                      {photoAlbumSyncIsRunning && bulkGenerationProgress?.currentLabel
+                        ? bulkGenerationProgress.currentLabel
+                        : photoAlbumSyncLastAtLabel}
+                    </p>
+                  </div>
+                  {photoAlbumSyncLastPlace && (
+                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-label="Last album photo transfer progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={photoAlbumSyncLastPlaceComplete ? 100 : photoAlbumSyncPercent}>
+                      <div
+                        className={`h-full transition-all ${photoAlbumSyncLastPlaceComplete ? 'bg-green-500' : photoAlbumSyncIsRunning ? 'bg-emerald-500' : 'bg-amber-400'}`}
+                        style={{ width: `${photoAlbumSyncLastPlaceComplete ? 100 : photoAlbumSyncPercent}%` }}
+                      />
+                    </div>
+                  )}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[9px] font-semibold text-slate-500">
+                    <span>Today: {Number(photoAlbumSyncStatus?.daily_count || 0)}/{Number(photoAlbumSyncStatus?.daily_limit || 6)} albums started</span>
+                    <span>Next start window: {photoAlbumSyncNextAtLabel}</span>
+                    <span>{photoTransferLocationCount} albums queued</span>
+                  </div>
+                </>
+              )}
+            </section>
+
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
               <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="mb-4 flex items-center gap-3 border-b border-slate-100 pb-4">
@@ -11960,8 +12144,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                   <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
                     <p className="text-xs font-black text-slate-900">Daily Photo Album Sync</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes up to three albums per Colombo day, with at least two hours between sync starts. If you close Admin mid-sync, the remaining photos resume in the next allowed window. Images are fetched one at a time with a 10-second pause.</p>
-                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes up to three albums per Colombo day, with two hours between sync starts. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes up to six albums per Colombo day, at least one hour apart. If you close Admin mid-sync, the remaining photos resume in the next allowed window. Images are fetched one at a time with a 10-second pause.</p>
+                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes up to six albums per Colombo day, with one hour between sync starts. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
                       <Icon name={photoTransferInProgress ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${photoTransferInProgress ? 'animate-spin' : ''}`} />
                       {photoTransferInProgress ? 'Syncing album…' : `Sync next album · ${photoTransferLocationCount} queued`}
                     </button>

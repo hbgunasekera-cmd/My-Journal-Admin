@@ -1,5 +1,5 @@
 import { fetchTrustedImage, validateImageUrl } from '../server/api-security.js';
-import { withApiErrorLogging } from '../server/error-logger.js';
+import { withApiErrorLogging, writeAdminErrorLog } from '../server/error-logger.js';
 import sharp from 'sharp';
 
 async function handler(req, res) {
@@ -17,7 +17,11 @@ async function handler(req, res) {
       parsedUrl.pathname = `${parsedUrl.pathname.replace(/=[^/]*$/, '')}=s0`;
     }
 
-    const { buffer, contentType } = await fetchTrustedImage(parsedUrl.toString());
+    const { buffer, contentType } = await fetchTrustedImage(parsedUrl.toString(), {
+      userAgent: req.headers['user-agent'],
+      acceptLanguage: req.headers['accept-language'],
+      referer: req.headers.referer
+    });
     const shouldConvertToJpeg = req.query?.format === 'jpeg';
     const requestedWidth = Number.parseInt(req.query?.width, 10);
     const requestedHeight = Number.parseInt(req.query?.height, 10);
@@ -50,16 +54,42 @@ async function handler(req, res) {
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(outputBuffer);
   } catch (error) {
+    const upstreamStatus = Number(error?.status);
     const status = error.name === 'AbortError'
       ? 504
-      : [429, 503].includes(Number(error.status))
-        ? Number(error.status)
-        : 400;
-    console.warn('Cover image proxy rejected a request:', error.message);
+      : [403, 429, 503, 509].includes(upstreamStatus)
+        ? upstreamStatus
+        : error?.name === 'TypeError' || upstreamStatus >= 500
+          ? 502
+          : 400;
+    const locationId = typeof req.query?.location_id === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.query.location_id)
+      ? req.query.location_id
+      : null;
+    const photoNumber = Number.parseInt(req.query?.photo_number, 10);
+    const isAlbumSyncRequest = req.query?.task === 'google-photos-backup' && locationId;
+    const backendLogged = await writeAdminErrorLog(error, {
+      errorType: isAlbumSyncRequest ? 'Google Photos backend transfer' : 'Cover image proxy',
+      source: '/api/cover-image-proxy',
+      userAgent: req.headers['user-agent'],
+      context: {
+        task: isAlbumSyncRequest ? 'google-photos-backup' : 'cover-image-proxy',
+        action: 'fetch-source-image',
+        location_id: locationId,
+        photo_number: Number.isInteger(photoNumber) ? photoNumber : null,
+        photo_kind: ['gallery', 'cover'].includes(req.query?.photo_kind) ? req.query.photo_kind : null,
+        upstream_status: upstreamStatus || null,
+        response_status: status
+      }
+    });
+    // withApiErrorLogging wraps this route too; avoid a second generic record
+    // after the detailed proxy record has been written above.
+    req.adminErrorLogged = backendLogged;
     return res.status(status).json({
-      error: status === 429 || status === 503
+      error: [403, 429, 502, 503, 504, 509].includes(status)
         ? 'The image host is temporarily limiting requests. Pause the transfer and try again later.'
-        : 'Unable to fetch this image from an approved image host.'
+        : 'Unable to fetch this image from an approved image host.',
+      backend_logged: backendLogged
     });
   }
 }

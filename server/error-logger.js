@@ -118,6 +118,7 @@ export function withApiErrorLogging(handler) {
     const scheduleResponse = (original, payload, args) => {
       if (statusCode < 400 || errorResponseScheduled) return original(...args);
       errorResponseScheduled = true;
+      if (req.adminErrorLogged === true) return original(...args);
       pendingResponse = writeAdminErrorLog(responseError(payload, statusCode), {
         errorType: 'API response error',
         source: apiPath,

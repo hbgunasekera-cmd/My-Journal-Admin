@@ -91,21 +91,62 @@ export function validateImageUrl(value) {
   return url;
 }
 
-export async function fetchTrustedImage(value) {
+const getSafeForwardedHeader = (value, maxLength) => (
+  typeof value === 'string'
+  && value.length > 0
+  && value.length <= maxLength
+  && !/[\r\n]/.test(value)
+    ? value
+    : null
+);
+
+function getTrustedBrowserReferer(value) {
+  const candidate = getSafeForwardedHeader(value, 2048);
+  if (!candidate) return null;
+
+  try {
+    const referer = new URL(candidate);
+    if (referer.protocol !== 'https:') return null;
+
+    const trustedOrigins = new Set(['https://my-journal-admin.vercel.app']);
+    for (const configuredUrl of [process.env.PUBLIC_APP_URL, process.env.VERCEL_URL]) {
+      if (!configuredUrl) continue;
+      try {
+        trustedOrigins.add(new URL(
+          configuredUrl.startsWith('http') ? configuredUrl : `https://${configuredUrl}`
+        ).origin);
+      } catch {
+        // Ignore invalid optional deployment configuration.
+      }
+    }
+
+    return trustedOrigins.has(referer.origin) ? referer.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchTrustedImage(value, browserHeaders = {}) {
   let url = validateImageUrl(value);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
+  const requestHeaders = {
+    'User-Agent': getSafeForwardedHeader(browserHeaders.userAgent, 512)
+      || 'Mozilla/5.0 (compatible; MyJournalImageFetcher/1.0)',
+    // Keep the request image-focused while forwarding the real browser language preferences.
+    'Accept': 'image/jpeg,image/png,image/webp,image/avif,image/*;q=0.8,*/*;q=0.5'
+  };
+  const acceptLanguage = getSafeForwardedHeader(browserHeaders.acceptLanguage, 256);
+  const referer = getTrustedBrowserReferer(browserHeaders.referer);
+  if (acceptLanguage) requestHeaders['Accept-Language'] = acceptLanguage;
+  if (referer) requestHeaders.Referer = referer;
 
   try {
     for (let redirects = 0; redirects <= 3; redirects += 1) {
       const response = await fetch(url, {
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; MyJournalImageFetcher/1.0)',
-          // Prefer JPEG so image hosts do not negotiate AVIF/WebP for Meta's image_url endpoint.
-          'Accept': 'image/jpeg,image/png;q=0.9,image/*;q=0.8'
-        }
+        headers: requestHeaders
       });
 
       if (response.status >= 300 && response.status < 400) {
