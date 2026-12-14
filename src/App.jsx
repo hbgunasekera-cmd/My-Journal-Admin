@@ -2064,6 +2064,7 @@ function App() {
   const [photoAlbumSyncNextAllowedAt, setPhotoAlbumSyncNextAllowedAt] = useState(null);
   const [photoAlbumSyncStatus, setPhotoAlbumSyncStatus] = useState(null);
   const [photoAlbumSyncStatusError, setPhotoAlbumSyncStatusError] = useState('');
+  const photoAlbumSyncStatusErrorsLoggedRef = useRef(new Set());
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
   const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
@@ -5758,16 +5759,43 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const { data, error } = await supabaseClient.rpc('get_photo_album_sync_status');
       if (!isCurrent) return;
       if (error) {
-        setPhotoAlbumSyncStatusError(error.message || 'Could not load the saved photo sync status.');
-        logClientError(error, {
-          errorType: 'Photo album sync status',
-          source: '/rest/v1/rpc/get_photo_album_sync_status',
-          context: { task: 'google-photos-backup', action: 'load-sync-status' }
-        });
+        const rpcError = describeDatabaseError(error);
+        const missingRpc = /PGRST202|42883/i.test(rpcError.code)
+          || /could not find the function|function .* does not exist|schema cache/i.test(rpcError.formatted);
+        const statusErrorMessage = missingRpc
+          ? 'The saved photo sync status function is missing from the Supabase schema cache.'
+          : rpcError.formatted || 'Could not load the saved photo sync status.';
+        setPhotoAlbumSyncStatusError(statusErrorMessage);
+
+        // A missing RPC is a deployment/configuration issue that stays the same
+        // across tab switches. Keep one structured Admin log entry until a
+        // successful status read confirms the database schema has caught up.
+        const errorKey = `${rpcError.code}|${rpcError.message}|${rpcError.details}`;
+        if (!photoAlbumSyncStatusErrorsLoggedRef.current.has(errorKey)) {
+          photoAlbumSyncStatusErrorsLoggedRef.current.add(errorKey);
+          const normalizedError = new Error(rpcError.formatted || statusErrorMessage);
+          normalizedError.name = 'Database RPC Error';
+          if (rpcError.code) normalizedError.code = rpcError.code;
+          logClientError(normalizedError, {
+            errorType: 'Photo album sync status',
+            source: '/rest/v1/rpc/get_photo_album_sync_status',
+            context: {
+              task: 'google-photos-backup',
+              action: 'load-sync-status',
+              rpc_function: 'get_photo_album_sync_status',
+              backend_error_code: rpcError.code || null,
+              backend_error_message: rpcError.message || null,
+              backend_error_details: rpcError.details || null,
+              backend_error_hint: rpcError.hint || null,
+              backend_http_status: rpcError.status || null
+            }
+          });
+        }
         return;
       }
 
       const status = data && typeof data === 'object' ? data : {};
+      photoAlbumSyncStatusErrorsLoggedRef.current.clear();
       setPhotoAlbumSyncStatus(status);
       setPhotoAlbumSyncStatusError('');
       const parsedNextAt = Date.parse(status.next_allowed_at || '');
