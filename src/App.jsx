@@ -9588,26 +9588,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                         {/* ACTION 1: MANUAL STATUS TOGGLE SWITCH */}
                         <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5">
-                          {hasSupabasePhotoBackup && (
-                            <span
-                              role="img"
-                              aria-label="Google Photos album fully backed up to Supabase"
-                              title="Google Photos album fully backed up to Supabase"
-                              className="h-2.5 w-2.5 rounded-full border border-white bg-purple-600 shadow"
-                            />
-                          )}
-                          {hasArticle && (
-                            <span
-                              role="img"
-                              aria-label={hasFactCheck ? 'Web fact-check complete' : 'Article not web fact-checked'}
-                              title={hasFactCheck
-                                ? 'Web fact-check complete'
-                                : hasAiOnlyFallback
-                                  ? 'AI-only article; no web fact-check'
-                                  : 'Article not web fact-checked'}
-                              className={`h-2.5 w-2.5 rounded-full border border-white shadow ${hasFactCheck ? 'bg-emerald-500' : 'bg-amber-400'}`}
-                            />
-                          )}
                           <button
                           disabled={bulkTaskRunning}
                           onClick={async () => {
@@ -9659,15 +9639,39 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         />
 
                         <div className="flex flex-col gap-1.5 px-1">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
                             <Icon name="map-pin" className="w-3 h-3 text-slate-400" />
                             <input
                               type="text"
                               defaultValue={p.locality || ''}
                               placeholder="Unknown Locality"
                               onBlur={(e) => updatePlaceField(p.id, 'locality', e.target.value)}
-                              className="text-[9px] font-bold text-slate-400 uppercase bg-transparent border-none outline-none focus:bg-slate-50 rounded w-full truncate"
+                              className="min-w-0 flex-1 truncate rounded border-none bg-transparent text-[9px] font-bold uppercase text-slate-400 outline-none focus:bg-slate-50"
                             />
+                            {(hasArticle || hasSupabasePhotoBackup) && (
+                              <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
+                                {hasArticle && (
+                                  <span
+                                    role="img"
+                                    aria-label={hasFactCheck ? 'Web fact-check complete' : 'Article not web fact-checked'}
+                                    title={hasFactCheck
+                                      ? 'Web fact-check complete'
+                                      : hasAiOnlyFallback
+                                        ? 'AI-only article; no web fact-check'
+                                        : 'Article not web fact-checked'}
+                                    className={`h-2.5 w-2.5 rounded-full ring-1 ring-white shadow-sm ${hasFactCheck ? 'bg-emerald-500' : 'bg-amber-400'}`}
+                                  />
+                                )}
+                                {hasSupabasePhotoBackup && (
+                                  <span
+                                    role="img"
+                                    aria-label="Google Photos album fully backed up to Supabase"
+                                    title="Google Photos album fully backed up to Supabase"
+                                    className="h-2.5 w-2.5 rounded-full bg-purple-600 ring-1 ring-white shadow-sm"
+                                  />
+                                )}
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5">
