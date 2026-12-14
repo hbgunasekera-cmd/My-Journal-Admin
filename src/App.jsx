@@ -2065,6 +2065,7 @@ function App() {
   const [photoAlbumSyncStatus, setPhotoAlbumSyncStatus] = useState(null);
   const [photoAlbumSyncStatusError, setPhotoAlbumSyncStatusError] = useState('');
   const photoAlbumSyncStatusErrorsLoggedRef = useRef(new Set());
+  const [photoAlbumManualDailyLimit, setPhotoAlbumManualDailyLimit] = useState(6);
   const [locationAlbumEditor, setLocationAlbumEditor] = useState(null);
   const [locationAlbumSubmitting, setLocationAlbumSubmitting] = useState(false);
   const [adminErrorLogs, setAdminErrorLogs] = useState([]);
@@ -3285,7 +3286,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
-  const transferGooglePhotosToSupabase = async (requestedPlaces = places, { automatic = false } = {}) => {
+  const transferGooglePhotosToSupabase = async (
+    requestedPlaces = places,
+    { automatic = false, dailyLimitOverride = 6 } = {}
+  ) => {
     const operation = 'Google Photos backup to Supabase';
     const bucketName = 'Photo Albums';
     if (photoTransferInProgressRef.current || coverPhotoUploadInProgressRef.current || photoAlbumCreationInProgressRef.current || bulkGenerationProgress?.running) return;
@@ -3324,10 +3328,28 @@ const REFRESH_INTERVAL_SECONDS = 600;
     photoTransferInProgressRef.current = true;
     setPhotoTransferInProgress(true);
     let attemptedAt = null;
+    const requestedDailyLimit = !automatic && Number(dailyLimitOverride) === 12 ? 12 : 6;
+    const reservationRpc = requestedDailyLimit > 6
+      ? 'reserve_photo_album_sync_override'
+      : 'reserve_photo_album_sync';
     try {
+      const reservationArgs = { p_location_id: selectedTarget.place.id };
+      if (requestedDailyLimit > 6) reservationArgs.p_daily_limit = requestedDailyLimit;
       const { data: reservation, error: claimError } = await supabaseClient
-        .rpc('reserve_photo_album_sync', { p_location_id: selectedTarget.place.id });
+        .rpc(reservationRpc, reservationArgs);
       if (claimError) throw claimError;
+      const effectiveDailyLimit = Number(reservation?.daily_limit) || requestedDailyLimit;
+      const reservedCount = Number(reservation?.daily_count);
+      setPhotoAlbumSyncStatus((currentStatus) => ({
+        ...(currentStatus || {}),
+        daily_count: Number.isFinite(reservedCount)
+          ? reservedCount
+          : Number(currentStatus?.daily_count) || 0,
+        daily_limit: effectiveDailyLimit,
+        minimum_interval_hours: Number(reservation?.minimum_interval_hours) || 1,
+        next_allowed_at: reservation?.next_allowed_at || currentStatus?.next_allowed_at || null
+      }));
+      setPhotoAlbumManualDailyLimit(effectiveDailyLimit >= 12 ? 12 : 6);
       if (!reservation?.allowed) {
         const requestedNextAt = Date.parse(reservation?.next_allowed_at || '');
         const safeNextAt = Number.isFinite(requestedNextAt)
@@ -3343,7 +3365,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
             }).format(new Date(safeNextAt))
             : 'the next available window';
           triggerToast(reservation?.reason === 'daily_limit'
-            ? `Daily limit reached: six albums have been started today. Next sync is available ${nextLabel} Sri Lanka time.`
+            ? `Daily limit reached: ${reservation?.daily_count || effectiveDailyLimit} of ${effectiveDailyLimit} albums have been started today. Next sync is available ${nextLabel} Sri Lanka time.`
             : `Please wait one hour between album syncs. Next sync is available ${nextLabel} Sri Lanka time.`);
         }
         photoTransferInProgressRef.current = false;
@@ -3360,7 +3382,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         last_sync_at: attemptedAt,
         last_location_id: selectedTarget.place.id,
         daily_count: reservation.daily_count,
-        daily_limit: reservation.daily_limit || 6,
+        daily_limit: effectiveDailyLimit,
         minimum_interval_hours: reservation.minimum_interval_hours || 1,
         next_allowed_at: Number.isFinite(nextAllowedAt) ? new Date(nextAllowedAt).toISOString() : null
       }));
@@ -3379,13 +3401,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
         logClientError(normalizedError, {
           errorType: 'Photo album daily sync schedule',
-          source: '/rest/v1/rpc/reserve_photo_album_sync',
+          source: `/rest/v1/rpc/${reservationRpc}`,
           context: {
             task: 'google-photos-backup',
             action: 'reserve-photo-album-sync-window',
+            rpc_function: reservationRpc,
             location_id: String(selectedTarget.place.id),
             place_name: String(selectedTarget.place.place_name || ''),
-            daily_limit: 6,
+            daily_limit: requestedDailyLimit,
             minimum_interval_hours: 1,
             backend_error_code: rpcError.code || null,
             backend_error_message: rpcError.message || null,
@@ -3395,7 +3418,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
           }
         });
         triggerToast(missingRpc
-          ? `Album sync RPC is missing from Supabase. Run 20261214000500_photo_album_sync_pacing.sql in SQL Editor; a Vercel deploy alone will not create it. ${errorMessage}`
+          ? `Album sync RPC is missing from Supabase. Apply 20261214000600_photo_album_sync_override.sql in SQL Editor before using the override. ${errorMessage}`
           : `Could not reserve the album sync window. ${errorMessage}`);
       }
       photoTransferInProgressRef.current = false;
@@ -5798,6 +5821,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       photoAlbumSyncStatusErrorsLoggedRef.current.clear();
       setPhotoAlbumSyncStatus(status);
       setPhotoAlbumSyncStatusError('');
+      setPhotoAlbumManualDailyLimit(Number(status.daily_limit) >= 12 ? 12 : 6);
       const parsedNextAt = Date.parse(status.next_allowed_at || '');
       setPhotoAlbumSyncNextAllowedAt(Number.isFinite(parsedNextAt)
         ? new Date(parsedNextAt).toISOString()
@@ -12046,7 +12070,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
               {photoAlbumSyncStatusError ? (
                 <p className="mt-4 rounded-xl bg-rose-50 px-3 py-2 text-[10px] leading-relaxed text-rose-700">
-                  {photoAlbumSyncStatusError} Apply <code>20261214000500_photo_album_sync_pacing.sql</code> in Supabase SQL Editor to enable saved status.
+                  {photoAlbumSyncStatusError} Apply <code>20261214000600_photo_album_sync_override.sql</code> in Supabase SQL Editor to enable saved status and the daily-limit override.
                 </p>
               ) : (
                 <>
@@ -12176,11 +12200,25 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                   <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
                     <p className="text-xs font-black text-slate-900">Daily Photo Album Sync</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">When you open Admin and sign in, it starts or resumes up to six albums per Colombo day, at least one hour apart. If you close Admin mid-sync, the remaining photos resume in the next allowed window. Images are fetched one at a time with a 10-second pause.</p>
-                    <button type="button" onClick={() => void transferGooglePhotosToSupabase()} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title="Starts or resumes up to six albums per Colombo day, with one hour between sync starts. Interrupted albums resume before new albums." className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
+                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Automatic sync defaults to six starts per Colombo day. Choose the 12-start override before manually syncing to raise today’s cap. Starts remain one hour apart; interrupted albums resume before new ones, with photo requests sequential and 10 seconds apart.</p>
+                    <label className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[9px] font-black uppercase text-slate-600">
+                      <span>Daily start limit</span>
+                      <select
+                        value={photoAlbumManualDailyLimit}
+                        onChange={(event) => setPhotoAlbumManualDailyLimit(Number(event.target.value) === 12 ? 12 : 6)}
+                        disabled={Number(photoAlbumSyncStatus?.daily_limit) >= 12}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[9px] font-black text-emerald-800 outline-none disabled:cursor-not-allowed disabled:bg-slate-50"
+                        aria-label="Daily photo album sync start limit"
+                      >
+                        <option value={6}>6 · Default</option>
+                        <option value={12}>12 · Override today</option>
+                      </select>
+                    </label>
+                    <button type="button" onClick={() => void transferGooglePhotosToSupabase(places, { dailyLimitOverride: photoAlbumManualDailyLimit })} disabled={bulkTaskRunning || photoTransferLocationCount === 0} title={`Starts or resumes an album with a daily cap of up to ${Number(photoAlbumSyncStatus?.daily_limit) >= 12 ? 12 : photoAlbumManualDailyLimit}; one hour between starts. Interrupted albums resume before new albums.`} className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-emerald-800 hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-50">
                       <Icon name={photoTransferInProgress ? 'refresh-cw' : 'image'} className={`h-3.5 w-3.5 ${photoTransferInProgress ? 'animate-spin' : ''}`} />
-                      {photoTransferInProgress ? 'Syncing album…' : `Sync next album · ${photoTransferLocationCount} queued`}
+                      {photoTransferInProgress ? 'Syncing album…' : `Sync Next Album · ${photoTransferLocationCount} queued`}
                     </button>
+                    {Number(photoAlbumSyncStatus?.daily_limit) >= 12 && <p className="mt-2 text-[9px] font-semibold text-emerald-800">Today’s 12-start override is active until Colombo midnight.</p>}
                   </div>
                   <div className="rounded-2xl border border-amber-100 bg-amber-50/50 p-4">
                     <p className="text-xs font-black text-slate-900">Generate QR JPG</p>
