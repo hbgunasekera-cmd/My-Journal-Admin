@@ -9269,7 +9269,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             My Journal Admin
           </h1>
           <nav className="flex min-w-0 max-w-full overflow-x-auto no-scrollbar bg-slate-100 p-1 rounded-xl gap-1">
-            {['places', 'social', 'articles', 'map', 'automation', 'dashboard', 'error-logs'].map(t => (
+            {['places', 'social', 'map', 'articles', 'automation', 'dashboard', 'error-logs'].map(t => (
               <button
                 key={t}
                 onClick={() => {
