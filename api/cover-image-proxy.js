@@ -2,6 +2,65 @@ import { fetchTrustedImage, validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging, writeAdminErrorLog } from '../server/error-logger.js';
 import sharp from 'sharp';
 
+const getGoogleImageAlternateUrl = (value) => {
+  const url = new URL(value);
+  if (/^lh\d+\.googleusercontent\.com$/i.test(url.hostname)) {
+    url.hostname = 'photos.fife.usercontent.google.com';
+    return url.toString();
+  }
+  if (url.hostname.toLowerCase() === 'photos.fife.usercontent.google.com') {
+    url.hostname = 'lh3.googleusercontent.com';
+    return url.toString();
+  }
+  return null;
+};
+
+const getSafeImageErrorSummary = (error) => {
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status > 0) return `HTTP ${status}`;
+  if (error?.name === 'AbortError') return 'request timed out';
+  const message = String(error?.message || '');
+  const safeMessages = [
+    'Image host is not allowed.',
+    'Image redirect could not be followed safely.',
+    'Image URL is invalid.',
+    'The requested resource is not an image.',
+    'Image exceeds the 10 MB limit.',
+    'Image response had no body.',
+    'Image redirect limit exceeded.'
+  ];
+  return safeMessages.includes(message) ? message : 'network or image fetch failed';
+};
+
+const fetchGooglePhotoImage = async (imageUrl, browserHeaders) => {
+  try {
+    return await fetchTrustedImage(imageUrl, browserHeaders);
+  } catch (primaryError) {
+    const alternateUrl = getGoogleImageAlternateUrl(imageUrl);
+    const primaryStatus = Number(primaryError?.status);
+    const canTryAlternate = alternateUrl
+      && ![403, 429, 502, 503, 504, 509].includes(primaryStatus)
+      && (primaryStatus === 404
+        || primaryStatus === 410
+        || primaryError?.name === 'TypeError'
+        || /redirect could not be followed safely|not an image|no body|host is not allowed/i
+          .test(String(primaryError?.message || '')));
+    if (!canTryAlternate) throw primaryError;
+
+    try {
+      return await fetchTrustedImage(alternateUrl, browserHeaders);
+    } catch (alternateError) {
+      const combinedError = new Error(
+        `Google Photos image fetch failed on both approved endpoints (${getSafeImageErrorSummary(primaryError)}; alternate endpoint: ${getSafeImageErrorSummary(alternateError)}).`
+      );
+      combinedError.status = Number(alternateError?.status) || primaryStatus || undefined;
+      combinedError.primaryStatus = primaryStatus || null;
+      combinedError.alternateStatus = Number(alternateError?.status) || null;
+      throw combinedError;
+    }
+  }
+};
+
 async function handler(req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
@@ -13,11 +72,17 @@ async function handler(req, res) {
 
   try {
     const parsedUrl = validateImageUrl(rawUrl);
-    if (/^lh\d+\.googleusercontent\.com$/i.test(parsedUrl.hostname)) {
-      parsedUrl.pathname = `${parsedUrl.pathname.replace(/=[^/]*$/, '')}=s0`;
+    // Keep Google Photos' supplied size suffix (for example =w1920-h1080).
+    // Replacing it with =s0 requests the full original and can exceed the
+    // migration's payload limit without improving the saved album photo.
+    if (parsedUrl.hostname === 'googleusercontent.com'
+      || parsedUrl.hostname.endsWith('.googleusercontent.com')
+      || parsedUrl.hostname === 'photos.fife.usercontent.google.com') {
+      const sizeSuffix = parsedUrl.pathname.match(/=([^/]+)$/)?.[1] || '';
+      if (!sizeSuffix) parsedUrl.pathname = `${parsedUrl.pathname}=w1920`;
+      else if (/^s0$/i.test(sizeSuffix)) parsedUrl.pathname = `${parsedUrl.pathname.slice(0, -sizeSuffix.length)}w1920`;
     }
-
-    const { buffer, contentType } = await fetchTrustedImage(parsedUrl.toString(), {
+    const { buffer, contentType } = await fetchGooglePhotoImage(parsedUrl.toString(), {
       userAgent: req.headers['user-agent'],
       acceptLanguage: req.headers['accept-language'],
       referer: req.headers.referer
@@ -78,7 +143,12 @@ async function handler(req, res) {
         location_id: locationId,
         photo_number: Number.isInteger(photoNumber) ? photoNumber : null,
         photo_kind: ['gallery', 'cover'].includes(req.query?.photo_kind) ? req.query.photo_kind : null,
+        source_host: (() => {
+          try { return new URL(rawUrl).hostname; } catch { return null; }
+        })(),
         upstream_status: upstreamStatus || null,
+        primary_status: Number(error?.primaryStatus) || null,
+        alternate_status: Number(error?.alternateStatus) || null,
         response_status: status
       }
     });
@@ -88,7 +158,7 @@ async function handler(req, res) {
     return res.status(status).json({
       error: [403, 429, 502, 503, 504, 509].includes(status)
         ? 'The image host is temporarily limiting requests. Pause the transfer and try again later.'
-        : 'Unable to fetch this image from an approved image host.',
+        : error.message || 'Unable to fetch this image from an approved image host.',
       backend_logged: backendLogged
     });
   }

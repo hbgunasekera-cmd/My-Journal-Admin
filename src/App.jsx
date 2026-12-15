@@ -3046,11 +3046,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     try {
       const parsed = new URL(candidate.startsWith('//') ? `https:${candidate}` : candidate);
       const hostname = parsed.hostname.toLowerCase();
-      if (hostname === 'photos.fife.usercontent.google.com') {
-        // Convert Google Photos' temporary/session image host to the public
-        // image CDN host used by the client app and the backup importer.
-        parsed.hostname = 'lh3.googleusercontent.com';
-      } else if (hostname !== 'googleusercontent.com' && !hostname.endsWith('.googleusercontent.com')) {
+      if (hostname !== 'googleusercontent.com' && !hostname.endsWith('.googleusercontent.com')) {
         return '';
       }
       if (!['http:', 'https:'].includes(parsed.protocol)) return '';
@@ -6176,17 +6172,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
         return;
       }
 
-      // Automatically fix Google Photos internal session URLs to public CDN URLs
-      if (processedVal.includes("photos.fife.usercontent.google.com")) {
-        processedVal = processedVal.replace(
-          "photos.fife.usercontent.google.com",
-          "lh3.googleusercontent.com"
-        );
-
-        // Also ensure it forces secure HTTPS protocol for Vercel compliance
-        if (processedVal.startsWith("http://")) {
-          processedVal = processedVal.replace("http://", "https://");
-        }
+      // Preserve Google Photos' own image host; the server proxy validates
+      // this exact hostname and can fall back between approved image hosts.
+      if (processedVal.startsWith("http://") && processedVal.includes("photos.fife.usercontent.google.com")) {
+        processedVal = processedVal.replace("http://", "https://");
       }
 
       updatePlaceField(id, field, processedVal);

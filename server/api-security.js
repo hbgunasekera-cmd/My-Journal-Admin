@@ -7,6 +7,7 @@ const IMAGE_HOST_SUFFIXES = [
 ];
 const IMAGE_HOSTS = new Set([
   'googleusercontent.com',
+  'photos.fife.usercontent.google.com',
   'i.ytimg.com',
   'pbs.twimg.com',
   'cdn.bsky.app',
