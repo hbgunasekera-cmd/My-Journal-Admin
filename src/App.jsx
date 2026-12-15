@@ -2090,6 +2090,8 @@ function App() {
   const [photoTransferInProgress, setPhotoTransferInProgress] = useState(false);
   const photoTransferInProgressRef = useRef(false);
   const coverPhotoUploadInProgressRef = useRef(false);
+  const supabaseCoverPhotoReconcileInProgressRef = useRef(false);
+  const supabaseCoverPhotoReconcileAttemptedRef = useRef(new Set());
   const autoPhotoAlbumSyncSlotRef = useRef(null);
   const [photoAlbumSyncNextAllowedAt, setPhotoAlbumSyncNextAllowedAt] = useState(null);
   const [photoAlbumSyncStatus, setPhotoAlbumSyncStatus] = useState(null);
@@ -3700,7 +3702,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
               const { error: checkpointError } = await supabaseClient
                 .from('travel_bucket_list')
-                .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
+                .update({
+                  supabase_album_photos: getLocationSupabasePhotoUrls(),
+                  cover_photo_url: locationCoverPhotoUrl
+                })
                 .eq('id', placeId);
               if (checkpointError) {
                 const checkpointFailure = new Error(
@@ -3713,7 +3718,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
               setPlaces((current) => current.map((item) => (
                 String(item.id) === placeId
-                  ? { ...item, supabase_album_photos: getLocationSupabasePhotoUrls() }
+                  ? {
+                    ...item,
+                    cover_photo_url: locationCoverPhotoUrl,
+                    supabase_album_photos: getLocationSupabasePhotoUrls()
+                  }
                   : item
               )));
               if (result === 'existing') locationExisting += 1;
@@ -3764,11 +3773,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
           } else {
             const { error: saveUrlsError } = await supabaseClient
               .from('travel_bucket_list')
-              .update({ supabase_album_photos: getLocationSupabasePhotoUrls() })
+              .update({
+                supabase_album_photos: getLocationSupabasePhotoUrls(),
+                ...(locationCoverPhotoUrl ? { cover_photo_url: locationCoverPhotoUrl } : {})
+              })
               .eq('id', placeId);
             if (saveUrlsError) {
               const persistenceError = new Error(
-                `Photos are in Supabase, but their URL list could not be saved to travel_bucket_list.supabase_album_photos: ${saveUrlsError.message || saveUrlsError}`
+                `Photos are in Supabase, but their photo URL fields could not be saved to travel_bucket_list: ${saveUrlsError.message || saveUrlsError}`
               );
               persistenceError.photoUrlListSaveError = true;
               persistenceError.cause = saveUrlsError;
@@ -3781,6 +3793,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
               String(item.id) === placeId
                 ? {
                   ...item,
+                  ...(locationCoverPhotoUrl ? { cover_photo_url: locationCoverPhotoUrl } : {}),
                   supabase_album_photos: getLocationSupabasePhotoUrls()
                 }
                 : item
@@ -3835,7 +3848,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
                 location_id: placeId,
                 place_name: String(place.place_name || ''),
                 photo_url_count: getLocationSupabasePhotoUrls().length,
-                column: 'supabase_album_photos'
+                columns: ['supabase_album_photos', 'cover_photo_url']
               }
             });
           } else {
@@ -4005,13 +4018,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
         ];
         const { error: saveError } = await supabaseClient
           .from('travel_bucket_list')
-          .update({ supabase_album_photos: nextPhotoUrls })
+          .update({
+            supabase_album_photos: nextPhotoUrls,
+            cover_photo_url: publicUrlData.publicUrl
+          })
           .eq('id', locationId);
         if (saveError) throw saveError;
 
         setPlaces((current) => current.map((item) => (
           String(item.id) === String(locationId)
-            ? { ...item, cover_photo_url: coverUrl, supabase_album_photos: nextPhotoUrls }
+            ? { ...item, cover_photo_url: publicUrlData.publicUrl, supabase_album_photos: nextPhotoUrls }
             : item
         )));
         updateBulkGenerationProgress({
@@ -5873,6 +5889,68 @@ const REFRESH_INTERVAL_SECONDS = 600;
     void loadPhotoAlbumSyncStatus();
     return () => { isCurrent = false; };
   }, [isLoggedIn, activeTab, mapDataLoaded]);
+
+  useEffect(() => {
+    if (!isLoggedIn || !mapDataLoaded || !places.length || supabaseCoverPhotoReconcileInProgressRef.current) return;
+
+    const pendingCoverUpdates = places.flatMap((place) => {
+      const locationId = String(place?.id || '');
+      const supabaseCoverUrl = getSupabaseCoverPhotoUrl(place?.supabase_album_photos);
+      if (!locationId || !supabaseCoverUrl
+        || String(place?.cover_photo_url || '') === supabaseCoverUrl
+        || supabaseCoverPhotoReconcileAttemptedRef.current.has(locationId)) {
+        return [];
+      }
+      return [{ locationId, placeName: String(place?.place_name || locationId), supabaseCoverUrl }];
+    });
+    if (!pendingCoverUpdates.length) return;
+
+    supabaseCoverPhotoReconcileInProgressRef.current = true;
+    void (async () => {
+      const reconciledCovers = new Map();
+      const batchSize = 8;
+      for (let index = 0; index < pendingCoverUpdates.length; index += batchSize) {
+        const batch = pendingCoverUpdates.slice(index, index + batchSize);
+        await Promise.all(batch.map(async ({ locationId, placeName, supabaseCoverUrl }) => {
+          supabaseCoverPhotoReconcileAttemptedRef.current.add(locationId);
+          let error = null;
+          try {
+            const result = await supabaseClient
+              .from('travel_bucket_list')
+              .update({ cover_photo_url: supabaseCoverUrl })
+              .eq('id', locationId);
+            error = result.error;
+          } catch (requestError) {
+            error = requestError;
+          }
+          if (error) {
+            logClientError(error, {
+              errorType: 'Supabase cover photo URL reconciliation',
+              source: '/rest/v1/travel_bucket_list',
+              context: {
+                task: 'google-photos-backup',
+                action: 'reconcile-supabase-cover-photo-url',
+                location_id: locationId,
+                place_name: placeName,
+                column: 'cover_photo_url'
+              }
+            });
+            return;
+          }
+          reconciledCovers.set(locationId, supabaseCoverUrl);
+        }));
+      }
+
+      if (reconciledCovers.size) {
+        setPlaces((current) => current.map((place) => {
+          const coverUrl = reconciledCovers.get(String(place?.id || ''));
+          return coverUrl ? { ...place, cover_photo_url: coverUrl } : place;
+        }));
+      }
+    })().finally(() => {
+      supabaseCoverPhotoReconcileInProgressRef.current = false;
+    });
+  }, [isLoggedIn, mapDataLoaded, places]);
 
   useEffect(() => {
     if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress || coverPhotoUploadInProgressRef.current) return;
