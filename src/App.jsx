@@ -3039,6 +3039,13 @@ const REFRESH_INTERVAL_SECONDS = 600;
       : photo?.url || photo?.photo_url || photo?.download_url || photo?.share_url || photo?.src || ''
   );
 
+  const isGooglePhotoImageHost = (hostname) => {
+    const normalizedHost = String(hostname || '').toLowerCase();
+    return normalizedHost === 'googleusercontent.com'
+      || normalizedHost.endsWith('.googleusercontent.com')
+      || normalizedHost === 'photos.fife.usercontent.google.com';
+  };
+
   const normalizeGooglePhotoImageUrl = (value) => {
     const candidate = String(value || '').trim().replace(/&amp;/gi, '&').replace(/[),.;]+$/, '');
     if (!candidate) return '';
@@ -3046,9 +3053,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     try {
       const parsed = new URL(candidate.startsWith('//') ? `https:${candidate}` : candidate);
       const hostname = parsed.hostname.toLowerCase();
-      if (hostname !== 'googleusercontent.com' && !hostname.endsWith('.googleusercontent.com')) {
-        return '';
-      }
+      if (!isGooglePhotoImageHost(hostname)) return '';
       if (!['http:', 'https:'].includes(parsed.protocol)) return '';
       parsed.protocol = 'https:';
       parsed.hash = '';
@@ -3934,6 +3939,46 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const operation = 'Cover Photo backup to Supabase';
     const bucketName = 'Photo Albums';
 
+    const removePreviousCoverObjects = async (folder, keepObjectPath) => {
+      const pageSize = 100;
+      let offset = 0;
+      const oldCoverPaths = [];
+
+      while (true) {
+        const { data, error } = await supabaseClient.storage
+          .from(bucketName)
+          .list(folder, {
+            limit: pageSize,
+            offset,
+            sortBy: { column: 'name', order: 'asc' }
+          });
+        if (error) throw error;
+
+        const entries = Array.isArray(data) ? data : [];
+        entries.forEach((entry) => {
+          const filename = String(entry?.name || '');
+          const objectPath = `${folder}/${filename}`;
+          if (entry?.id
+            && /^cover photo\.(?:jpe?g|png|webp|gif|avif)$/i.test(filename)
+            && objectPath !== keepObjectPath) {
+            oldCoverPaths.push(objectPath);
+          }
+        });
+
+        if (entries.length < pageSize) break;
+        offset += entries.length;
+      }
+
+      let removedCount = 0;
+      for (let index = 0; index < oldCoverPaths.length; index += pageSize) {
+        const batch = oldCoverPaths.slice(index, index + pageSize);
+        const { error } = await supabaseClient.storage.from(bucketName).remove(batch);
+        if (error) throw error;
+        removedCount += batch.length;
+      }
+      return removedCount;
+    };
+
     // Keep the cover source URL editable for non-Google images. Only Google
     // Photos URLs are copied into Storage by this action.
     if (!googlePhotoUrl) return updatePlaceField(locationId, 'cover_photo_url', coverUrl);
@@ -4021,6 +4066,27 @@ const REFRESH_INTERVAL_SECONDS = 600;
           .eq('id', locationId);
         if (saveError) throw saveError;
 
+        let staleCoverCleanupError = null;
+        try {
+          await removePreviousCoverObjects(folder, objectPath);
+        } catch (error) {
+          // Keep the newly saved database URL valid even if Storage cleanup of
+          // an older file is denied or temporarily unavailable.
+          staleCoverCleanupError = error;
+          logClientError(error, {
+            errorType: 'Supabase previous cover cleanup',
+            source: `storage/${bucketName}`,
+            context: {
+              task: 'google-photos-backup',
+              action: 'remove-previous-cover-photo',
+              location_id: String(locationId),
+              place_name: String(place.place_name || ''),
+              bucket: bucketName,
+              keep_object_path: objectPath
+            }
+          });
+        }
+
         setPlaces((current) => current.map((item) => (
           String(item.id) === String(locationId)
             ? { ...item, cover_photo_url: publicUrlData.publicUrl, supabase_album_photos: nextPhotoUrls }
@@ -4032,7 +4098,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
           current: 1,
           currentLabel: `${label} · Cover Photo saved`
         });
-        triggerToast(`Cover Photo uploaded to the ${label} Supabase album.`);
+        triggerToast(staleCoverCleanupError
+          ? `Cover Photo uploaded to the ${label} Supabase album. An older cover file could not be removed.`
+          : `Cover Photo uploaded to the ${label} Supabase album.`);
         return true;
       } catch (error) {
         recordBulkGenerationError(
@@ -6065,6 +6133,45 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   };
 
+  const removeSupabaseLocationGalleryPhotos = async (folder) => {
+    const bucketName = 'Photo Albums';
+    const pageSize = 100;
+    let offset = 0;
+    const objectPaths = [];
+
+    while (true) {
+      const { data, error } = await supabaseClient.storage
+        .from(bucketName)
+        .list(folder, {
+          limit: pageSize,
+          offset,
+          sortBy: { column: 'name', order: 'asc' }
+        });
+      if (error) throw error;
+
+      const entries = Array.isArray(data) ? data : [];
+      entries.forEach((entry) => {
+        const filename = String(entry?.name || '');
+        const isImageFile = entry?.id
+          && /\.(?:jpe?g|png|webp|gif|avif)$/i.test(filename)
+          && !/^cover photo\./i.test(filename);
+        if (isImageFile) objectPaths.push(`${folder}/${filename}`);
+      });
+
+      if (entries.length < pageSize) break;
+      offset += entries.length;
+    }
+
+    let removedCount = 0;
+    for (let index = 0; index < objectPaths.length; index += pageSize) {
+      const batch = objectPaths.slice(index, index + pageSize);
+      const { error } = await supabaseClient.storage.from(bucketName).remove(batch);
+      if (error) throw error;
+      removedCount += batch.length;
+    }
+    return removedCount;
+  };
+
   const submitLocationPhotoAlbum = async () => {
     if (!locationAlbumEditor || locationAlbumSubmitting) return;
     const place = places.find((item) => String(item.id) === String(locationAlbumEditor.placeId));
@@ -6082,8 +6189,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const invalidPhotoUrl = photoUrls.find((url) => {
       try {
         const parsed = new URL(url);
-        return parsed.protocol !== 'https:'
-          || !(parsed.hostname === 'googleusercontent.com' || parsed.hostname.endsWith('.googleusercontent.com'));
+        return parsed.protocol !== 'https:' || !isGooglePhotoImageHost(parsed.hostname);
       } catch {
         return true;
       }
@@ -6094,9 +6200,18 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
 
     setLocationAlbumSubmitting(true);
+    let removedPhotoCount = 0;
+    let storageCleanupStarted = false;
     try {
-      const savedCoverPhotoUrl = getSupabaseCoverPhotoUrl(place.supabase_album_photos);
+      const folder = getSupabasePhotoAlbumFolders(places).get(String(place.id))?.folder;
+      if (!folder) throw new Error('Could not determine this location’s Supabase album folder.');
+
+      const savedCoverPhotoUrl = getSupabaseCoverPhotoUrl(place.supabase_album_photos)
+        || (isSupabaseCoverPhotoUrl(place.cover_photo_url) ? place.cover_photo_url : null);
       const initialSupabasePhotoUrls = savedCoverPhotoUrl ? [savedCoverPhotoUrl] : [];
+      storageCleanupStarted = true;
+      removedPhotoCount = await removeSupabaseLocationGalleryPhotos(folder);
+
       const { error: saveError } = await supabaseClient
         .from('travel_bucket_list')
         .update({ album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls })
@@ -6120,17 +6235,23 @@ const REFRESH_INTERVAL_SECONDS = 600;
       }
     } catch (error) {
       logClientError(error, {
-        errorType: 'Location photo album submission',
+        errorType: storageCleanupStarted
+          ? 'Supabase photo album replacement cleanup'
+          : 'Location photo album submission',
         source: '/places/photo-album',
         context: {
           task: 'google-photos-backup',
-          action: 'submit-location-photo-urls',
+          action: storageCleanupStarted
+            ? 'replace-location-photo-urls-and-storage'
+            : 'submit-location-photo-urls',
           location_id: String(place.id),
           place_name: String(place.place_name || ''),
-          photo_url_count: photoUrls.length
+          photo_url_count: photoUrls.length,
+          storage_folder: getSupabasePhotoAlbumFolders(places).get(String(place.id))?.folder || null,
+          removed_supabase_photo_count: removedPhotoCount
         }
       });
-      triggerToast(`Could not save the Photo Album URLs: ${error?.message || error}`);
+      triggerToast(`Could not replace the Supabase Photo Album: ${error?.message || error}`);
     } finally {
       setLocationAlbumSubmitting(false);
     }
@@ -13236,8 +13357,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
               </p>
               <div className="mt-3 rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 text-[10px] leading-relaxed text-emerald-900">
                 {locationAlbumEditor.status === 'done'
-                  ? 'Submitting will save the URLs, create or reuse this location’s named folder in the Photo Albums bucket, and transfer its photos. Files already present are skipped.'
-                  : 'Submitting saves these URLs. Mark the location Done to create its named Supabase album and transfer the photos automatically.'}
+                  ? 'Submitting replaces this location’s Supabase gallery photos and URL list, keeps its Cover Photo, then syncs the submitted Google Photos URLs.'
+                  : 'Submitting replaces any existing Supabase gallery copies and saves these URLs. Mark the location Done to sync the new photos; its Cover Photo is kept.'}
               </div>
             </div>
 
