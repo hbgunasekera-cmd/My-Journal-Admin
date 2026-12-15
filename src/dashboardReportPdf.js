@@ -56,6 +56,57 @@ const aggregateInteractions = (records, nameGetter) => {
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 };
 
+const getQrVisitDetails = (visit = {}) => {
+  const rawPath = String(visit.landing_url || visit.landing_page || visit.page_path || '').trim();
+  let queryUtmSource = '';
+  try {
+    queryUtmSource = new URLSearchParams(rawPath.includes('?') ? rawPath.split('?').slice(1).join('?').split('#')[0] : '').get('utm_source') || '';
+  } catch {
+    // Use the stored source fields when the landing URL is malformed.
+  }
+  const utmSource = String(visit.utm_source || queryUtmSource || '').trim().toLowerCase();
+  const normalizedUtmSource = utmSource.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const normalizedSource = String(visit.source || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const randomQr = normalizedUtmSource === 'scan_qr_random' || normalizedSource === 'qr_scan_random';
+  const isQr = randomQr
+    || /(?:^|_)(?:qr|qrcode)(?:_|$)/.test(normalizedUtmSource)
+    || normalizedSource === 'qr_scan'
+    || normalizedSource.startsWith('qr_scan_');
+  if (!isQr) return null;
+
+  let landingPage = rawPath || 'Unknown landing page';
+  try {
+    if (/^https?:\/\//i.test(landingPage)) {
+      const parsed = new URL(landingPage);
+      landingPage = `${parsed.origin}${parsed.pathname}`;
+    } else {
+      landingPage = landingPage.split(/[?#]/)[0].trim();
+    }
+  } catch {
+    landingPage = landingPage.split(/[?#]/)[0].trim();
+  }
+  const normalizedLanding = landingPage.toLowerCase().replace(/\/+$/, '') || '/';
+  let normalizedLandingPath = normalizedLanding;
+  if (/^https?:\/\//i.test(landingPage)) {
+    try { normalizedLandingPath = new URL(landingPage).pathname.toLowerCase().replace(/\/+$/, '') || '/'; } catch { /* Keep the normalized destination. */ }
+  }
+  const isMainPage = ['/', 'main page', 'home', 'index.html'].includes(normalizedLandingPath);
+  const isGallery = visit.category === 'gallery' || /^\/?gallery(?:\/|$)/.test(normalizedLandingPath);
+  const type = randomQr
+    ? 'QR Scan - Random'
+    : isMainPage
+      ? 'QR Scan - Main Page'
+      : isGallery
+        ? 'QR Scan - Gallery'
+        : 'QR Scan - Other';
+  let displayLanding = landingPage;
+  if (isMainPage) displayLanding = 'Main Page (/)';
+  else if (landingPage !== 'Unknown landing page' && !/^https?:\/\//i.test(landingPage)) {
+    displayLanding = `/${landingPage.replace(/^\/+/, '')}`;
+  }
+  return { type, landingPage: displayLanding, key: `${type.toLowerCase()}\u0000${normalizedLanding}` };
+};
+
 const buildTrend = (visits, periodType, rangeStart) => {
   const valid = visits.map((visit) => ({ visit, date: new Date(visit.created_at) }))
     .filter(({ date }) => Number.isFinite(date.getTime()));
@@ -522,7 +573,34 @@ export const createDashboardReportPdf = ({
   const trend = buildTrend(visits, periodType, rangeStart);
   const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
   const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => String(visit.city) + ', ' + String(visit.country || 'Unknown'));
-  const sourceCounts = makeCounts(visits, (visit) => visit.source || 'Unclassified');
+  const qrLandingGroups = new Map();
+  const qrTypeTotals = new Map([
+    ['QR Scan - Main Page', 0],
+    ['QR Scan - Gallery', 0],
+    ['QR Scan - Random', 0],
+    ['QR Scan - Other', 0]
+  ]);
+  visits.forEach((visit) => {
+    const qrDetails = getQrVisitDetails(visit);
+    if (!qrDetails) return;
+    qrTypeTotals.set(qrDetails.type, (qrTypeTotals.get(qrDetails.type) || 0) + 1);
+    const row = qrLandingGroups.get(qrDetails.key) || {
+      type: qrDetails.type,
+      landingPage: qrDetails.landingPage,
+      human: 0,
+      automated: 0,
+      unclassified: 0,
+      total: 0
+    };
+    row.total += 1;
+    if (visit.isHuman) row.human += 1;
+    else if (visit.isBot) row.automated += 1;
+    else row.unclassified += 1;
+    qrLandingGroups.set(qrDetails.key, row);
+  });
+  const qrLandingRows = [...qrLandingGroups.values()].sort((left, right) => right.total - left.total || left.type.localeCompare(right.type) || left.landingPage.localeCompare(right.landingPage));
+  const nonQrVisits = visits.filter((visit) => !getQrVisitDetails(visit));
+  const sourceCounts = makeCounts(nonQrVisits, (visit) => visit.source || 'Unclassified');
   const deviceCounts = makeCounts(visits, (visit) => visit.device || 'Unknown');
   const osCounts = makeCounts(visits, (visit) => visit.os || 'Unknown');
   const pageCounts = makeCounts(humanVisits, (visit) => visit.normalizedPagePath || visit.page_path || 'Unknown');
@@ -654,7 +732,69 @@ export const createDashboardReportPdf = ({
   });
   drawWrapped('Category totals can be lower than total human visits because only recognized content routes are included.', MARGIN, Math.min(y + 4, PAGE_HEIGHT - 54), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 2);
 
-  // Page 4: ranked summaries are easier to scan than copying every dashboard row.
+  // QR performance combines the attribution source with the landing route so
+  // the three QR entry points remain measurable in every report period.
+  const qrTotal = [...qrTypeTotals.values()].reduce((sum, count) => sum + count, 0);
+  const qrMetricCards = [
+    ['QR scans', qrTotal, COLORS.blue],
+    ['Main Page', qrTypeTotals.get('QR Scan - Main Page') || 0, COLORS.teal],
+    ['Location Gallery', qrTypeTotals.get('QR Scan - Gallery') || 0, COLORS.orange],
+    ['Random URL', qrTypeTotals.get('QR Scan - Random') || 0, COLORS.purple],
+    ['Other QR landing', qrTypeTotals.get('QR Scan - Other') || 0, COLORS.gray]
+  ];
+  const qrRowsPerPage = 24;
+  const qrPageCount = Math.max(1, Math.ceil(qrLandingRows.length / qrRowsPerPage));
+  for (let pageIndex = 0; pageIndex < qrPageCount; pageIndex += 1) {
+    y = beginPage(pageIndex ? 'QR scan performance - continued' : 'QR scan performance', 'Source and landing page identify each QR destination');
+    if (pageIndex === 0) {
+      const qrMetricGap = 6;
+      const qrMetricWidth = (CONTENT_WIDTH - qrMetricGap * (qrMetricCards.length - 1)) / qrMetricCards.length;
+      qrMetricCards.forEach((metric, index) => metricCard(MARGIN + index * (qrMetricWidth + qrMetricGap), y, qrMetricWidth, metric[0], metric[1], metric[2]));
+      y += 70;
+    }
+    y = heading('Scans by QR type and landing page', MARGIN, y);
+    if (!qrLandingRows.length) {
+      text(MARGIN, y + 7, 'No QR-attributed visits were recorded in this period.', 8, COLORS.muted);
+      y += 28;
+    } else {
+      const columns = [
+        { label: 'QR TYPE', width: 122, key: 'type' },
+        { label: 'LANDING PAGE / URL', width: 204, key: 'landingPage' },
+        { label: 'HUMAN', width: 39, key: 'human' },
+        { label: 'AUTO', width: 43, key: 'automated' },
+        { label: 'UNCLASS.', width: 58, key: 'unclassified' },
+        { label: 'TOTAL', width: CONTENT_WIDTH - 466, key: 'total' }
+      ];
+      rect(MARGIN, y - 2, CONTENT_WIDTH, 17, '#edf3f8');
+      let columnX = MARGIN;
+      columns.forEach((column) => {
+        text(columnX + 3, y + 1, column.label, 6.4, COLORS.navy, 'F2');
+        columnX += column.width;
+      });
+      y += 19;
+      const rows = qrLandingRows.slice(pageIndex * qrRowsPerPage, (pageIndex + 1) * qrRowsPerPage);
+      rows.forEach((row, rowIndex) => {
+        columnX = MARGIN;
+        columns.forEach((column) => {
+          const value = row[column.key];
+          if (column.key === 'landingPage') {
+            const readablePath = toAscii(value).replace(/\//g, ' / ');
+            drawWrapped(readablePath, columnX + 3, y, column.width - 7, 6.8, COLORS.ink, 8, 2);
+          } else {
+            const cell = column.key === 'type' ? toAscii(value) : number(value);
+            text(columnX + 3, y + 2, cell, column.key === 'type' ? 6.8 : 7, COLORS.ink, column.key === 'total' ? 'F2' : 'F1');
+          }
+          columnX += column.width;
+        });
+        if (rowIndex % 2 === 1) rect(MARGIN, y + 15, CONTENT_WIDTH, 0.4, '#edf1f6');
+        y += 22;
+      });
+    }
+    const qrNoteY = Math.min(y + 6, PAGE_HEIGHT - 65);
+    drawWrapped('Main Page means the Main Site QR landing on /. Gallery means a Location Gallery QR. Random URL is identified by utm_source=scan_qr_random. Other QR covers QR-attributed routes outside those groups. Counts include all visits and show Human, Automated, and Unclassified splits.', MARGIN, qrNoteY, CONTENT_WIDTH, 7.2, COLORS.muted, 10, 4);
+  }
+
+  // Audience profile: ranked summaries are easier to scan than copying every dashboard row.
   y = beginPage('Audience and traffic profile', 'Geography is limited to human-classified visits; other breakdowns describe all logged visits');
   const gap = 24;
   const colWidth = (CONTENT_WIDTH - gap) / 2;
@@ -667,15 +807,15 @@ export const createDashboardReportPdf = ({
   const definitionY = Math.min(profileBottom + 8, PAGE_HEIGHT - 93);
   rect(MARGIN, definitionY, CONTENT_WIDTH, 54, '#f7f9fc');
   text(MARGIN + 11, definitionY + 8, 'Classification note', 8, COLORS.navy, 'F2');
-  drawWrapped('Traffic source and device breakdowns include all records in scope. Geography excludes automated and unclassified records to reduce bot-driven location counts.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
+  drawWrapped('Traffic sources list non-QR sources; device breakdowns include all visits. QR-attributed visits are detailed in the QR scan performance section. Geography excludes automated and unclassified records to reduce bot-driven location counts.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
 
-  // Page 5: engagement charts and exact interval counts mirror the Dashboard's daily/monthly view.
+  // Engagement charts and exact interval counts mirror the Dashboard's daily/monthly view.
   y = beginPage('Likes, shares & comments', 'Likes and comments plus Article, Gallery, and Video share counts');
   y = addEngagementChart('Engagement by time interval', engagementTrend.data, MARGIN, y, CONTENT_WIDTH, 145, engagementTrend.unclassifiedShares);
   y += 4;
   y = addEngagementIntervalTable('Exact values by interval', engagementTrend.data, MARGIN, y, CONTENT_WIDTH);
 
-  // Page 6: engagement is aggregated by title/place; no individual personal data is included.
+  // Engagement is aggregated by title/place; no individual personal data is included.
   y = beginPage('Engagement details', 'Counts are grouped by location or video title; ranked lists show up to six leading items');
   const twoCol = (CONTENT_WIDTH - 22) / 2;
   const rowHeight = 186;
@@ -689,7 +829,7 @@ export const createDashboardReportPdf = ({
   text(MARGIN + 11, engagementNoteY + 8, 'Engagement total: ' + number(interactionTotal), 9, COLORS.navy, 'F2');
   drawWrapped('Location share counts group by location name; video clip shares are included under their saved video title when available. The report does not include IP addresses, emails, or raw share records.', MARGIN + 11, engagementNoteY + 25, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 2);
 
-  // Page 7: operational queue is summarized by place and category, not raw comments.
+  // Operational queue is summarized by place and category, not raw comments.
   y = beginPage('Audience and pending activity', 'A compact operational snapshot for the selected period');
   const pendingCards = [
     ['Subscribers', subscribers.length, COLORS.blue],
