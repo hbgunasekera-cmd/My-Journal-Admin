@@ -4092,6 +4092,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
             ? { ...item, cover_photo_url: publicUrlData.publicUrl, supabase_album_photos: nextPhotoUrls }
             : item
         )));
+        // A new cover can complete or reveal an incomplete album. Re-arm its
+        // automatic check once this one-image upload releases the lock.
+        autoPhotoAlbumSyncSlotRef.current = null;
         updateBulkGenerationProgress({
           completed: 1,
           failed: 0,
@@ -6017,7 +6020,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
   }, [isLoggedIn, mapDataLoaded, places]);
 
   useEffect(() => {
-    if (!isLoggedIn || !mapDataLoaded || !places.length || bulkGenerationProgress?.running || photoTransferInProgress || coverPhotoUploadInProgressRef.current) return;
+    if (!isLoggedIn || !mapDataLoaded || !places.length
+      || bulkGenerationProgress?.running
+      || photoTransferInProgress
+      || photoAlbumCreationInProgress
+      || coverPhotoUploadInProgressRef.current) return;
 
     const hasPendingAlbum = places.some((place) => (
       (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
@@ -6034,8 +6041,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
     const delay = Math.max(0, nextAt - Date.now()) + 1_000;
     const timer = window.setTimeout(() => {
       if (autoPhotoAlbumSyncSlotRef.current === slotKey) return;
-      autoPhotoAlbumSyncSlotRef.current = slotKey;
-      void transferGooglePhotosToSupabase(places, { automatic: true });
+      const transfer = transferGooglePhotosToSupabase(places, { automatic: true });
+      // A competing upload can make the transfer decline immediately. Only
+      // consume this slot if the album sync actually acquired its lock.
+      autoPhotoAlbumSyncSlotRef.current = photoTransferInProgressRef.current ? slotKey : null;
+      void transfer;
     }, delay);
     return () => window.clearTimeout(timer);
   }, [
@@ -6044,7 +6054,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
     places,
     photoAlbumSyncNextAllowedAt,
     bulkGenerationProgress?.running,
-    photoTransferInProgress
+    photoTransferInProgress,
+    photoAlbumCreationInProgress
   ]);
 
   useEffect(() => {
@@ -6105,6 +6116,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
 
     if (!error) {
+      if (isPendingToCompleted) autoPhotoAlbumSyncSlotRef.current = null;
       triggerToast('Updated Successfully');
       refreshAllData();
       return true;
@@ -6223,10 +6235,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
           ? { ...item, album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls }
           : item
       )));
+      autoPhotoAlbumSyncSlotRef.current = null;
       void refreshAllData();
 
       setLocationAlbumEditor(null);
-      if (place.status === 'done') {
+      if (['done', 'completed'].includes(String(place.status || '').toLowerCase())) {
         await transferGooglePhotosToSupabase([
           { ...place, album_photos: photoUrls, supabase_album_photos: initialSupabasePhotoUrls }
         ]);
@@ -7738,6 +7751,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           p.id === place.id ? { ...p, ...updatedPlacePayload } : p
         )
       );
+      if (String(place.status || '').toLowerCase() !== 'done') {
+        autoPhotoAlbumSyncSlotRef.current = null;
+      }
       return true;
 
     } catch (err) {
