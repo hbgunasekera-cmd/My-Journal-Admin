@@ -7959,12 +7959,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
       const emailList = subscribers.map(s => s.email);
 
-      // 2. Parse and apply structural Google Photos proxy URL transformations 
+      // 2. Serve the cover through My Journal so email clients never need
+      // direct access to a Google Photos or Supabase Storage URL.
       let emailCoverImageUrl = '';
       if (locationData.cover_photo_url) {
-        let targetUrl = locationData.cover_photo_url.replace(/^http:\/\//i, 'https://');
-        const baseUrl = targetUrl.split('=')[0];
-        emailCoverImageUrl = `${baseUrl}=w600-h338-c`;
+        const coverProxyUrl = new URL('/api/gallery-photo', 'https://www.myjournalview.com');
+        coverProxyUrl.searchParams.set('slug', generateCleanSlug(locationData.slug || locationData.place_name || ''));
+        coverProxyUrl.searchParams.set('filename', 'photo-00.jpg');
+        coverProxyUrl.searchParams.set('cover', 'column');
+        coverProxyUrl.searchParams.set('render', 'image');
+        coverProxyUrl.searchParams.set('v', String(Date.now()));
+        emailCoverImageUrl = coverProxyUrl.href;
       }
 
       const locationName = locationData.place_name || 'Remote Target Location';
@@ -7983,12 +7988,13 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 24px; color: #1e293b; max-width: 600px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 24px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
 
    ${emailCoverImageUrl ? `
-   <div style="width: 100%; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; border-radius: 16px; margin-bottom: 20px; background-color: #f1f5f9;">
-  <img 
-    src="${escapeHtml(emailCoverImageUrl)}" 
-    alt="${escapeHtml(locationName)}" 
-    style="width: 100%; height: 100%; object-fit: cover; display: block; max-height: 280px;"
-  />
+   <div style="margin: 0 0 20px; overflow: hidden; border-radius: 16px; line-height: 0;">
+    <img
+      src="${escapeHtml(emailCoverImageUrl)}"
+      alt="${escapeHtml(locationName)}"
+      width="600"
+      style="display: block; width: 100%; max-width: 600px; height: auto; border: 0; outline: none; text-decoration: none;"
+    />
    </div>
   ` : ''}
 
