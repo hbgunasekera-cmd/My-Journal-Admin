@@ -140,6 +140,29 @@ const createGooglePhotoProxyUrl = (imageUrl, { locationId, photoNumber, photoKin
   if (photoKind) params.set('photo_kind', photoKind);
   return `/api/cover-image-proxy?${params.toString()}`;
 };
+const buildMyJournalCoverImageUrl = (place) => {
+  const sourceUrl = String(place?.cover_photo_url || '').trim();
+  const slug = generateCleanSlug(place?.slug || place?.place_name || '');
+  if (!sourceUrl || !slug) return '';
+
+  // Version the same-origin route without putting the upstream photo URL in
+  // the public query string. The version changes when a cover is replaced.
+  let firstHash = 2166136261;
+  let secondHash = 2246822519;
+  for (let index = 0; index < sourceUrl.length; index += 1) {
+    const code = sourceUrl.charCodeAt(index);
+    firstHash = Math.imul(firstHash ^ code, 16777619);
+    secondHash = Math.imul(secondHash ^ code, 3266489917);
+  }
+  const version = `${(firstHash >>> 0).toString(16).padStart(8, '0')}${(secondHash >>> 0).toString(16).padStart(8, '0')}`;
+  const imageUrl = new URL('/api/gallery-photo', 'https://www.myjournalview.com');
+  imageUrl.searchParams.set('slug', slug);
+  imageUrl.searchParams.set('filename', 'photo-00.jpg');
+  imageUrl.searchParams.set('cover', 'column');
+  imageUrl.searchParams.set('render', 'image');
+  imageUrl.searchParams.set('v', version);
+  return imageUrl.href;
+};
 
 // --- Drag and Drop Engine ---
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
@@ -5093,7 +5116,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         body: JSON.stringify({
           platform,
           text: socialText,
-          imageUrl: p.cover_photo_url,
+          imageUrl: buildMyJournalCoverImageUrl(p),
           link: shareLink,
         }),
       });
@@ -5149,7 +5172,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const response = await fetch('/api/share-mastodon', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tootText, coverImageUrl: p.cover_photo_url, locationName }),
+        body: JSON.stringify({ tootText, coverImageUrl: buildMyJournalCoverImageUrl(p), locationName }),
       });
 
       if (!response.ok) throw new Error("Failed to post to Mastodon");
@@ -5202,7 +5225,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: bskyText,
-          coverImageUrl: p.cover_photo_url,
+          coverImageUrl: buildMyJournalCoverImageUrl(p),
           locationName
         }),
       });
@@ -5260,7 +5283,8 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     const finalDescription = `${locationName} \n\n${shortDesc}\n\n📍Location: ${locationName}\n© Hasitha Gunasekera\n\n${dynamicHashtags}`;
 
-    const pinterestUrl = `https://www.pinterest.com/pin/create/button/?url=${encodeURIComponent(shareUrl)}&media=${encodeURIComponent(p.cover_photo_url)}&description=${encodeURIComponent(finalDescription)}`;
+    const publicCoverUrl = buildMyJournalCoverImageUrl(p);
+    const pinterestUrl = `https://www.pinterest.com/pin/create/button/?url=${encodeURIComponent(shareUrl)}&media=${encodeURIComponent(publicCoverUrl)}&description=${encodeURIComponent(finalDescription)}`;
 
     const popup = window.open(pinterestUrl, '_blank', 'width=750,height=600');
     if (popup) {
@@ -7963,13 +7987,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       // direct access to a Google Photos or Supabase Storage URL.
       let emailCoverImageUrl = '';
       if (locationData.cover_photo_url) {
-        const coverProxyUrl = new URL('/api/gallery-photo', 'https://www.myjournalview.com');
-        coverProxyUrl.searchParams.set('slug', generateCleanSlug(locationData.slug || locationData.place_name || ''));
-        coverProxyUrl.searchParams.set('filename', 'photo-00.jpg');
-        coverProxyUrl.searchParams.set('cover', 'column');
-        coverProxyUrl.searchParams.set('render', 'image');
-        coverProxyUrl.searchParams.set('v', String(Date.now()));
-        emailCoverImageUrl = coverProxyUrl.href;
+        emailCoverImageUrl = buildMyJournalCoverImageUrl(locationData);
       }
 
       const locationName = locationData.place_name || 'Remote Target Location';

@@ -1,6 +1,7 @@
 // api/cron-publish.js
 import { createClient } from '@supabase/supabase-js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { buildPublicGalleryCoverProxyUrl } from '../server/public-image-proxy.js';
 
 const PLATFORM_COLUMNS = {
   instagram: 'published_instagram_at',
@@ -8,6 +9,17 @@ const PLATFORM_COLUMNS = {
   mastodon: 'published_masto_at',
   bluesky: 'published_bsky_at'
 };
+
+const cleanGallerySlug = (value) => String(value || '')
+  .trim()
+  .toLowerCase()
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .replace(/[–—]/g, '-')
+  .replace(/[^a-z0-9\s-]/g, '')
+  .replace(/\s+/g, '-')
+  .replace(/-+/g, '-')
+  .replace(/^-+|-+$/g, '');
 
 async function handler(req, res) {
   // 0. CRITICAL: Force Vercel to never cache this GET request. 
@@ -64,7 +76,7 @@ async function handler(req, res) {
 
     const p = places[0];
     const locationName = p.place_name || "Island Vignette";
-    const shareLink = `https://www.myjournalview.com/?place=${encodeURIComponent(locationName)}`;
+    const shareLink = `https://www.myjournalview.com/gallery/${cleanGallerySlug(p.slug || locationName)}`;
 
     // 4. CLEAN AND EXTRACT CONTENT
     const storyText = p.ai_article?.story || p.ai_article?.description || "";
@@ -129,6 +141,10 @@ async function handler(req, res) {
     const successfulUpdates = {};
     const failedPlatforms = [];
     const nowISO = new Date().toISOString();
+    const publicCoverImageUrl = buildPublicGalleryCoverProxyUrl({
+      slug: p.slug || locationName,
+      sourceUrl: p.cover_photo_url
+    });
 
     const dispatch = (platform, path, payload, column) => {
       publishJobs.push({
@@ -149,28 +165,28 @@ async function handler(req, res) {
     // Pipeline A: Instagram
     if (!p.published_instagram_at && instagramToken) {
       dispatch('instagram', '/api/share-meta', {
-        platform: 'instagram', text: buildMetaText(2200), imageUrl: p.cover_photo_url
+        platform: 'instagram', text: buildMetaText(2200), imageUrl: publicCoverImageUrl, link: shareLink
       }, PLATFORM_COLUMNS.instagram);
     }
 
     // Pipeline B: Threads
     if (!p.published_threads_at && threadsToken) {
       dispatch('threads', '/api/share-meta', {
-        platform: 'threads', text: buildMetaText(500), imageUrl: p.cover_photo_url
+        platform: 'threads', text: buildMetaText(500), imageUrl: publicCoverImageUrl, link: shareLink
       }, PLATFORM_COLUMNS.threads);
     }
 
     // Pipeline C: Mastodon
     if (!p.published_masto_at) {
       dispatch('mastodon', '/api/share-mastodon', {
-        tootText: buildMastodonText(), coverImageUrl: p.cover_photo_url, locationName
+        tootText: buildMastodonText(), coverImageUrl: publicCoverImageUrl, locationName
       }, PLATFORM_COLUMNS.mastodon);
     }
 
     // Pipeline D: Bluesky
     if (!p.published_bsky_at) {
       dispatch('bluesky', '/api/share-bluesky', {
-        text: buildBlueskyText(), coverImageUrl: p.cover_photo_url, locationName
+        text: buildBlueskyText(), coverImageUrl: publicCoverImageUrl, locationName
       }, PLATFORM_COLUMNS.bluesky);
     }
 

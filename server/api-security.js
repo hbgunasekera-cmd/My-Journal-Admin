@@ -82,7 +82,16 @@ export function validateImageUrl(value) {
   }
 
   const hostname = url.hostname.toLowerCase();
-  const allowedHost = IMAGE_HOSTS.has(hostname) || IMAGE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+  const isMyJournalGalleryProxy = hostname === 'www.myjournalview.com'
+    && url.pathname === '/api/gallery-photo'
+    && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(url.searchParams.get('slug') || '')
+    && url.searchParams.get('filename') === 'photo-00.jpg'
+    && url.searchParams.get('cover') === 'column'
+    && url.searchParams.get('render') === 'image'
+    && /^[a-f0-9]{16}$/i.test(url.searchParams.get('v') || '');
+  const allowedHost = isMyJournalGalleryProxy
+    || IMAGE_HOSTS.has(hostname)
+    || IMAGE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
   const allowedPort = !url.port || url.port === '443' || (url.protocol === 'http:' && url.port === '80');
   if (!['https:', 'http:'].includes(url.protocol) || !allowedHost || url.username || url.password || !allowedPort) {
     throw new Error('Image host is not allowed.');

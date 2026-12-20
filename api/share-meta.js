@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { TwitterApi } from 'twitter-api-v2';
 import { fetchTrustedImage, requireTrustedMutation, validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { buildPublicGalleryCoverProxyUrlFromLink } from '../server/public-image-proxy.js';
 
 async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -105,12 +106,12 @@ async function handler(req, res) {
       return res.status(400).json({ error: "Missing required imageUrl payload attribute." });
     }
 
-    // Meta must fetch a public URL. VERCEL_URL can point to a protected deployment URL,
-    // so use the configured public app URL or the production domain instead.
-    const hostDomain = process.env.PUBLIC_APP_URL
-      ? new URL(process.env.PUBLIC_APP_URL).origin
-      : "https://my-journal-admin.vercel.app";
-    const unblockableImageUrl = `${hostDomain}/api/cover-image-proxy?format=jpeg&url=${encodeURIComponent(imageUrl)}`;
+    // Meta must fetch a public image URL. Use the client site's first-party
+    // gallery proxy so Google Photos and Supabase Storage URLs stay private.
+    const unblockableImageUrl = buildPublicGalleryCoverProxyUrlFromLink(link, imageUrl);
+    if (!unblockableImageUrl) {
+      return res.status(400).json({ error: 'A valid My Journal gallery link is required for the image preview.' });
+    }
 
     // ==========================================
     // INSTAGRAM ROUTE (Dynamic Architecture Router)

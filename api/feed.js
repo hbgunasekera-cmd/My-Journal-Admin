@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { buildPublicGalleryCoverProxyUrl } from '../server/public-image-proxy.js';
 
 const htmlEscape = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({
   '&': '&amp;',
@@ -55,7 +56,11 @@ async function handler(req, res) {
 
       let imageUrl = '';
       try {
-        imageUrl = validateImageUrl(place.cover_photo_url).toString();
+        const sourceUrl = validateImageUrl(place.cover_photo_url).toString();
+        imageUrl = buildPublicGalleryCoverProxyUrl({
+          placeName,
+          sourceUrl
+        }) || '';
       } catch {
         // Omit invalid images from the public feed.
       }
