@@ -6327,10 +6327,11 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       const matchesCat = filterCategory === 'All' || place.category === filterCategory;
       const matchesStatus = filterStatus === 'All' || place.status === filterStatus;
+      const isCompletedPlace = ['done', 'completed'].includes(String(place.status || '').trim().toLowerCase());
       const photoAlbumSynced = isSupabasePhotoAlbumComplete(place);
       const matchesPhotoAlbumSync = filterPhotoAlbumSync === 'All'
-        || (filterPhotoAlbumSync === 'synced' && photoAlbumSynced)
-        || (filterPhotoAlbumSync === 'not-synced' && !photoAlbumSynced);
+        || (isCompletedPlace && filterPhotoAlbumSync === 'synced' && photoAlbumSynced)
+        || (isCompletedPlace && filterPhotoAlbumSync === 'not-synced' && !photoAlbumSynced);
 
       return matchesSearch && matchesCat && matchesStatus && matchesPhotoAlbumSync;
     });
