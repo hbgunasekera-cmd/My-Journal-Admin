@@ -3234,7 +3234,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
   const getSupabasePhotoAlbumFolders = (sourcePlaces) => {
     const targets = sourcePlaces.filter((place) => place?.id && String(place?.place_name || '').trim());
     const getFolderBase = (place) => {
-      const slug = generateCleanSlug(place.place_name || '').slice(0, 110);
+      const slug = generateCleanSlug(place.slug || place.place_name || '').slice(0, 110);
       return slug || `location-${String(place.id).slice(0, 8).toLowerCase()}`;
     };
     const folderBaseCounts = new Map();
@@ -3252,117 +3252,58 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }));
   };
 
-  const createSupabasePhotoAlbums = async () => {
-    const operation = 'Supabase photo album setup';
-    const bucketName = 'Photo Albums';
-    const targets = places.filter((place) => place?.id && String(place?.place_name || '').trim());
+  const checkSupabasePhotoAlbumExists = async (place, folderNames = getSupabasePhotoAlbumFolders(places)) => {
+    const folderInfo = folderNames.get(String(place?.id || ''));
+    if (!folderInfo?.folder) throw new Error('Could not determine this location’s Supabase Photo Album folder.');
+    const { data, error } = await supabaseClient.storage
+      .from('Photo Albums')
+      .list(folderInfo.folder, { limit: 1 });
+    if (error) throw error;
+    return { ...folderInfo, exists: Array.isArray(data) && data.length > 0 };
+  };
 
-    if (photoAlbumCreationInProgressRef.current) return;
-    if (!targets.length) {
-      triggerToast('No saved locations are available to create photo albums.');
-      return;
+  const ensureSupabasePhotoAlbum = async (place, folderNames = getSupabasePhotoAlbumFolders(places), source = 'Google Photos location album') => {
+    const placeId = String(place?.id || '');
+    const folderInfo = folderNames.get(placeId);
+    if (!placeId || !folderInfo?.folder) throw new Error('Could not determine this location’s Supabase Photo Album folder.');
+
+    const bucketName = 'Photo Albums';
+    const { data, error: listError } = await supabaseClient.storage
+      .from(bucketName)
+      .list(folderInfo.folder, { limit: 1 });
+
+    // Storage folders are virtual. Any object under this prefix means the
+    // location album already exists, including legacy albums without a marker.
+    if (!listError && Array.isArray(data) && data.length > 0) {
+      return { ...folderInfo, created: false };
     }
 
-    photoAlbumCreationInProgressRef.current = true;
-    setPhotoAlbumCreationInProgress(true);
-    startBulkGenerationProgress(operation, targets.length);
-
-    const folderNames = getSupabasePhotoAlbumFolders(targets);
-
-    let completed = 0;
-    let failed = 0;
-    let nextIndex = 0;
-    let stopReason = null;
-    const workerCount = Math.min(5, targets.length);
-
-    const createNextAlbum = async () => {
-      while (nextIndex < targets.length && !stopReason) {
-        const place = targets[nextIndex++];
-        const placeId = String(place.id);
-        const { folder, label } = folderNames.get(placeId);
-        const markerPath = `${folder}/album.json`;
-        try {
-          const marker = {
-            location_id: placeId,
-            place_name: String(place.place_name).trim(),
-            category: String(place.category || 'Location'),
-            locality: String(place.locality || ''),
-            source: 'Google Photos location album'
-          };
-          try {
-            await retryStorageUpload(() => supabaseClient.storage
-              .from(bucketName)
-              .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
-                contentType: 'application/json',
-                upsert: false
-              }), ({ attempt, delayMs, status }) => updateBulkGenerationProgress({
-                currentLabel: `${label} · temporary Storage error ${status}; retry ${attempt}/${STORAGE_UPLOAD_RETRY_LIMIT} in ${Math.ceil(delayMs / 1000)}s`
-              }));
-          } catch (error) {
-            const isExistingMarker = Number(error.statusCode) === 409
-              || error.error === 'Duplicate'
-              || /already exists|duplicate/i.test(String(error.message || ''));
-            if (!isExistingMarker) throw error;
-          }
-
-          completed += 1;
-          clearBulkGenerationErrorsForPlace(operation, label);
-        } catch (error) {
-          failed += 1;
-          const isStoragePolicyError = /row-level security|rls policy/i.test(String(error?.message || ''));
-          const isFirstStoragePolicyError = isStoragePolicyError && !stopReason;
-          if (isStoragePolicyError && !stopReason) stopReason = error;
-
-          // RLS denial is a bucket-wide configuration failure. Keep one actionable
-          // log record instead of reporting the same problem for every location.
-          if (!stopReason || isFirstStoragePolicyError) {
-            recordBulkGenerationError(
-              operation,
-              label,
-              1,
-              error,
-              isStoragePolicyError
-                ? 'Apply the bucket-scoped Photo Albums INSERT policy in Supabase, then rerun album setup'
-                : 'Correct the Storage error, then rerun album setup'
-            );
-            logClientError(error, {
-              errorType: 'Supabase photo album setup',
-              source: `storage/${bucketName}`,
-              context: {
-                task: 'google-photos-backup',
-                action: 'create-location-album',
-                location_id: placeId,
-                place_name: String(place.place_name || ''),
-                bucket: bucketName,
-                object_path: markerPath
-              }
-            });
-          }
-        }
-
-        updateBulkGenerationProgress({ completed, failed, current: completed + failed });
-      }
+    // Listing is protected by Storage SELECT policies. If listing is unavailable,
+    // the non-upserting marker upload is still a safe existence check: it creates
+    // the album only when album.json is absent and treats a duplicate as existing.
+    const markerPath = `${folderInfo.folder}/album.json`;
+    const marker = {
+      location_id: placeId,
+      place_name: String(place.place_name || '').trim(),
+      slug: String(place.slug || folderInfo.folder),
+      category: String(place.category || 'Location'),
+      locality: String(place.locality || ''),
+      source
     };
-
     try {
-      await Promise.all(Array.from({ length: workerCount }, () => createNextAlbum()));
-      const skipped = Math.max(0, targets.length - completed - failed);
-      updateBulkGenerationProgress({
-        completed,
-        failed,
-        skipped,
-        stopped: Boolean(stopReason),
-        stopLabel: stopReason ? 'Stopped: Storage permission denied' : '',
-        running: false
-      });
-      triggerToast(stopReason
-        ? `Storage denied album creation. ${completed} completed, ${failed} failed, ${skipped} skipped. Apply the Storage policy, then rerun.`
-        : failed
-          ? `Created ${completed} of ${targets.length} albums; ${failed} failed. Details are in Bulk Operation Details.`
-          : `Created or found ${completed} location albums in the Photo Albums bucket.`);
-    } finally {
-      photoAlbumCreationInProgressRef.current = false;
-      setPhotoAlbumCreationInProgress(false);
+      await retryStorageUpload(() => supabaseClient.storage
+        .from(bucketName)
+        .upload(markerPath, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), {
+          contentType: 'application/json',
+          upsert: false
+        }));
+      return { ...folderInfo, created: true };
+    } catch (uploadError) {
+      const isExistingObject = Number(uploadError?.statusCode) === 409
+        || uploadError?.error === 'Duplicate'
+        || /already exists|duplicate/i.test(String(uploadError?.message || ''));
+      if (isExistingObject) return { ...folderInfo, created: false };
+      throw uploadError;
     }
   };
 
@@ -3405,8 +3346,40 @@ const REFRESH_INTERVAL_SECONDS = 600;
     });
     const selectedTarget = candidates[0];
 
+    // Claim the transfer slot before checking Storage so the automatic loader
+    // and a manual click cannot both pass the preflight at the same time.
     photoTransferInProgressRef.current = true;
     setPhotoTransferInProgress(true);
+    try {
+      const folderPlaces = places.map((place) => (
+        String(place?.id) === String(selectedTarget.place.id) ? selectedTarget.place : place
+      ));
+      const albumFolderNames = getSupabasePhotoAlbumFolders(folderPlaces);
+      const existingAlbum = await checkSupabasePhotoAlbumExists(selectedTarget.place, albumFolderNames);
+      if (!existingAlbum.exists) {
+        if (!automatic) triggerToast('Publish this location with Create Article to prepare its Supabase album before syncing photos.');
+        photoTransferInProgressRef.current = false;
+        setPhotoTransferInProgress(false);
+        return;
+      }
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Supabase photo album check',
+        source: 'storage/Photo Albums',
+        context: {
+          task: 'google-photos-backup',
+          action: 'check-album-before-photo-sync',
+          location_id: String(selectedTarget.place.id),
+          place_name: String(selectedTarget.place.place_name || ''),
+          bucket: 'Photo Albums'
+        }
+      });
+      if (!automatic) triggerToast(`Cannot sync photos until the Supabase album is verified: ${error?.message || error}`);
+      photoTransferInProgressRef.current = false;
+      setPhotoTransferInProgress(false);
+      return;
+    }
+
     let attemptedAt = null;
     let transferCompleted = false;
     const requestedDailyLimit = !automatic && Number(dailyLimitOverride) === 12 ? 12 : 6;
@@ -3518,7 +3491,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
     )));
     startBulkGenerationProgress(operation, 1, { openDetails: false });
 
-    const folderNames = getSupabasePhotoAlbumFolders(places);
+    const transferPlaces = places.map((place) => (
+      String(place?.id) === String(selectedTarget.place.id) ? selectedTarget.place : place
+    ));
+    const folderNames = getSupabasePhotoAlbumFolders(transferPlaces);
     const totalPhotos = targets.reduce((total, target) => (
       total + target.photos.length + (target.coverUrl ? 1 : 0)
     ), 0);
@@ -3580,14 +3556,6 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
         try {
           updateBulkGenerationProgress({ currentLabel: `${label} · preparing album` });
-          const marker = {
-            location_id: placeId,
-            place_name: String(place.place_name).trim(),
-            category: String(place.category || 'Location'),
-            locality: String(place.locality || ''),
-            source: 'Google Photos backup'
-          };
-          await uploadObject(`${folder}/album.json`, new Blob([JSON.stringify(marker, null, 2)], { type: 'application/json' }), 'application/json', label);
 
           for (let photoIndex = 0; photoIndex < photos.length && !stopReason; photoIndex += 1) {
             const photo = photos[photoIndex];
@@ -4084,11 +4052,31 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const saved = await updatePlaceField(locationId, 'cover_photo_url', coverUrl);
       if (!saved) return false;
 
+      let album;
+      try {
+        album = await checkSupabasePhotoAlbumExists(place, getSupabasePhotoAlbumFolders(places));
+      } catch (error) {
+        logClientError(error, {
+          errorType: 'Supabase photo album check',
+          source: 'storage/Photo Albums',
+          context: {
+            task: 'google-photos-backup',
+            action: 'check-album-before-cover-upload',
+            location_id: String(locationId),
+            place_name: String(place.place_name || ''),
+            bucket: bucketName
+          }
+        });
+        triggerToast(`Cover URL was saved, but the Supabase album could not be verified: ${error?.message || error}`);
+        return false;
+      }
+      if (!album.exists) {
+        triggerToast('Cover URL saved. Publish this location with Create Article to prepare its Supabase album before uploading the cover.');
+        return true;
+      }
+
       startBulkGenerationProgress(operation, 1);
-      const { folder, label } = getSupabasePhotoAlbumFolders(places).get(String(locationId)) || {
-        folder: `location-${String(locationId).slice(0, 8).toLowerCase()}`,
-        label: String(place.place_name || locationId)
-      };
+      const { folder, label } = album;
 
       try {
         updateBulkGenerationProgress({ currentLabel: `${label} · fetching cover photo` });
@@ -5877,61 +5865,6 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   }, [fetchAllRecords, fetchDashboardPageVisits, triggerToast]);
 
-  const bulkGenerateSlugs = async () => {
-    // Target places that are 'done' but missing a slug in the database
-    const targets = places.filter(p => p.status === 'done' && !p.slug);
-
-    if (targets.length === 0) {
-      triggerToast("No 'Done' places need slug updates.");
-      return;
-    }
-
-    startBulkGenerationProgress('Slug generation', targets.length);
-    triggerToast(`Generating and syncing slugs for ${targets.length} locations...`);
-
-    let updatedCount = 0;
-    let failedCount = 0;
-
-    for (let index = 0; index < targets.length; index += 1) {
-      const place = targets[index];
-      const generatedSlug = generateCleanSlug(place.place_name);
-      let error = null;
-      try {
-        const result = await supabaseClient
-          .from('travel_bucket_list')
-          .update({ slug: generatedSlug })
-          .eq('id', place.id);
-        error = result.error;
-      } catch (updateError) {
-        error = updateError;
-      }
-
-      if (!error) {
-        updatedCount++;
-        clearBulkGenerationErrorsForPlace('Slug generation', place.place_name);
-      } else {
-        failedCount++;
-        recordBulkGenerationError(
-          'Slug generation',
-          place.place_name,
-          1,
-          error,
-          'Slug was not saved; run bulk slug sync again to retry'
-        );
-      }
-      updateBulkGenerationProgress({ completed: updatedCount, failed: failedCount, current: index + 1 });
-
-      // Brief 200ms delay to respect potential database rate limits
-      await new Promise(r => setTimeout(r, 200));
-    }
-
-    updateBulkGenerationProgress({ running: false });
-    triggerToast(`Successfully synced slugs for ${updatedCount} locations!`);
-    refreshAllData(); // Refresh UI global state
-  };
-
-
-
   // --- HEADER: ADD LOCATION FUNCTIONS ---
 
 
@@ -6166,9 +6099,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
   // --- TAB 1: PLACES FUNCTIONS ---
   const updatePlaceField = async (id, field, value) => {
+    const currentPlace = places.find((place) => String(place.id) === String(id));
+    const isPublished = ['done', 'completed'].includes(String(currentPlace?.status || '').trim().toLowerCase());
+    if (field === 'place_name' && isPublished) {
+      if (String(value || '').trim() === String(currentPlace?.place_name || '').trim()) return true;
+      triggerToast('Location names are locked after the location is Done/Completed.');
+      return false;
+    }
+
     // 1. Prepare update object. Ensure value isn't undefined to prevent DB errors.
     const updateData = { [field]: value ?? null };
-    const currentPlace = places.find((place) => place.id === id);
 
     // Completion time is recorded only on the pending -> done/completed edge.
     // Reopening a completed place or re-saving its existing status preserves it.
@@ -6271,9 +6211,19 @@ const REFRESH_INTERVAL_SECONDS = 600;
     return removedCount;
   };
 
+  const openLocationPhotoAlbumEditor = (place) => {
+    if (!place?.id) return;
+    setLocationAlbumEditor({
+      placeId: String(place.id),
+      placeName: String(place.place_name || 'Location'),
+      status: place.status,
+      urlsText: getStoredPhotoUrlList(place.album_photos).join('\n')
+    });
+  };
+
   const submitLocationPhotoAlbum = async () => {
     if (!locationAlbumEditor || locationAlbumSubmitting) return;
-    const place = places.find((item) => String(item.id) === String(locationAlbumEditor.placeId));
+    let place = places.find((item) => String(item.id) === String(locationAlbumEditor.placeId));
     if (!place) {
       triggerToast('This location is no longer available. Refresh Places and try again.');
       setLocationAlbumEditor(null);
@@ -6301,15 +6251,22 @@ const REFRESH_INTERVAL_SECONDS = 600;
     setLocationAlbumSubmitting(true);
     let removedPhotoCount = 0;
     let storageCleanupStarted = false;
+    let albumExists = false;
+    let folder = null;
     try {
-      const folder = getSupabasePhotoAlbumFolders(places).get(String(place.id))?.folder;
-      if (!folder) throw new Error('Could not determine this location’s Supabase album folder.');
+      photoAlbumCreationInProgressRef.current = true;
+      setPhotoAlbumCreationInProgress(true);
+      const album = await checkSupabasePhotoAlbumExists(place, getSupabasePhotoAlbumFolders(places));
+      albumExists = album.exists;
+      folder = album.folder;
 
       const savedCoverPhotoUrl = getSupabaseCoverPhotoUrl(place.supabase_album_photos)
         || (isSupabaseCoverPhotoUrl(place.cover_photo_url) ? place.cover_photo_url : null);
       const initialSupabasePhotoUrls = savedCoverPhotoUrl ? [savedCoverPhotoUrl] : [];
-      storageCleanupStarted = true;
-      removedPhotoCount = await removeSupabaseLocationGalleryPhotos(folder);
+      if (albumExists) {
+        storageCleanupStarted = true;
+        removedPhotoCount = await removeSupabaseLocationGalleryPhotos(folder);
+      }
 
       const { error: saveError } = await supabaseClient
         .from('travel_bucket_list')
@@ -6335,13 +6292,17 @@ const REFRESH_INTERVAL_SECONDS = 600;
       void refreshAllData();
 
       setLocationAlbumEditor(null);
-      if (['done', 'completed'].includes(String(place.status || '').toLowerCase())) {
+      photoAlbumCreationInProgressRef.current = false;
+      setPhotoAlbumCreationInProgress(false);
+      if (['done', 'completed'].includes(String(place.status || '').trim().toLowerCase()) && albumExists) {
         await transferGooglePhotosToSupabase([{
           ...place,
           album_photos: photoUrls,
           supabase_album_photos: initialSupabasePhotoUrls,
           supabase_album_sync_attempted_at: null
         }]);
+      } else if (!albumExists) {
+        triggerToast('Photo URLs saved. Create Article will prepare this location’s Supabase album before syncing photos.');
       } else {
         triggerToast('Photo URLs saved. Mark this location Done to queue its album for the daily Supabase sync.');
       }
@@ -6359,12 +6320,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
           location_id: String(place.id),
           place_name: String(place.place_name || ''),
           photo_url_count: photoUrls.length,
-          storage_folder: getSupabasePhotoAlbumFolders(places).get(String(place.id))?.folder || null,
+          storage_folder: folder || getSupabasePhotoAlbumFolders(places).get(String(place.id))?.folder || null,
           removed_supabase_photo_count: removedPhotoCount
         }
       });
       triggerToast(`Could not replace the Supabase Photo Album: ${error?.message || error}`);
     } finally {
+      photoAlbumCreationInProgressRef.current = false;
+      setPhotoAlbumCreationInProgress(false);
       setLocationAlbumSubmitting(false);
     }
   };
@@ -7801,6 +7764,43 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       if (place.status === 'pending') articleUpdate.created_at = new Date().toISOString();
       await saveArticleUpdate(articleUpdate);
 
+      // Publishing finalizes the URL first, then creates the Storage album in
+      // that canonical location folder. The Places Photo Album button only
+      // edits the Google Photos source list and never repairs slugs or creates folders.
+      const publishedPlace = { ...place, ...articleUpdate };
+      let publishedAlbumReady = false;
+      photoAlbumCreationInProgressRef.current = true;
+      setPhotoAlbumCreationInProgress(true);
+      try {
+        const publishingPlaces = places.map((item) => (
+          String(item.id) === String(place.id) ? publishedPlace : item
+        ));
+        const album = await ensureSupabasePhotoAlbum(
+          publishedPlace,
+          getSupabasePhotoAlbumFolders(publishingPlaces),
+          'Location publishing'
+        );
+        publishedAlbumReady = true;
+        if (album.created) triggerToast(`Supabase Photo Album prepared for ${place.place_name}.`);
+      } catch (albumError) {
+        logClientError(albumError, {
+          errorType: 'Location publishing album setup',
+          source: 'storage/Photo Albums',
+          context: {
+            task: 'location-publishing',
+            action: 'create-or-check-location-album',
+            location_id: String(place.id),
+            place_name: String(place.place_name || ''),
+            slug: generatedSlug,
+            bucket: 'Photo Albums'
+          }
+        });
+        triggerToast(`Article published, but its Supabase album could not be prepared: ${albumError?.message || albumError}`);
+      } finally {
+        photoAlbumCreationInProgressRef.current = false;
+        setPhotoAlbumCreationInProgress(false);
+      }
+
       // 2. Trigger IndexNow with place name and dummy array to generate /gallery/ link
       const indexSuccess = await triggerIndexNow(place.place_name, [1]);
 
@@ -7853,6 +7853,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       );
       if (String(place.status || '').toLowerCase() !== 'done') {
         autoPhotoAlbumSyncSlotRef.current = null;
+      }
+      if (publishedAlbumReady
+        && (getLocationPhotoAssets(publishedPlace).length > 0 || normalizeGooglePhotoImageUrl(publishedPlace.cover_photo_url))) {
+        void transferGooglePhotosToSupabase([publishedPlace], { automatic: true });
       }
       return true;
 
@@ -10004,9 +10008,12 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       <div className="p-4 flex-1 flex flex-col gap-3">
                         <input
                           type="text"
+                          key={`${p.id}-${p.place_name}-${['done', 'completed'].includes(String(p.status || '').trim().toLowerCase()) ? 'locked' : 'editable'}`}
                           defaultValue={p.place_name}
                           onBlur={(e) => updatePlaceField(p.id, 'place_name', e.target.value.trim())}
-                          className="text-xs font-black uppercase text-slate-800 bg-transparent border-none outline-none focus:bg-slate-50 hover:bg-slate-50 transition-colors rounded px-1 w-full"
+                          disabled={['done', 'completed'].includes(String(p.status || '').trim().toLowerCase())}
+                          title={['done', 'completed'].includes(String(p.status || '').trim().toLowerCase()) ? 'Location names are locked after completion.' : 'Edit location name'}
+                          className="text-xs font-black uppercase text-slate-800 bg-transparent border-none outline-none focus:bg-slate-50 hover:bg-slate-50 transition-colors rounded px-1 w-full disabled:cursor-not-allowed disabled:text-slate-500 disabled:hover:bg-transparent"
                         />
 
                         <div className="flex flex-col gap-1.5 px-1">
@@ -10108,15 +10115,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         </button>
 
                         <button
-                          onClick={() => {
-                            const current = getStoredPhotoUrlList(p.album_photos).join('\n');
-                            setLocationAlbumEditor({
-                              placeId: String(p.id),
-                              placeName: String(p.place_name || 'Location'),
-                              status: p.status,
-                              urlsText: current
-                            });
-                          }}
+                          onClick={() => void openLocationPhotoAlbumEditor(p)}
                           className={`inline-flex h-8 w-8 items-center justify-center rounded-xl hover:bg-white hover:shadow-sm transition-all ${getLocationPhotoAssets(p).length > 0 ? 'text-emerald-600' : 'text-slate-400'}`}
                           title="Add or submit Google Photos URLs to this location album"
                           aria-label={`Photo Album for ${p.place_name}`}
@@ -12502,13 +12501,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         : 'Fact-check Articles'}
                     </button>
                   </div>
-                  <div className="rounded-2xl border border-sky-100 bg-sky-50/50 p-4">
-                    <p className="text-xs font-black text-slate-900">Sync Slugs</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Create and save missing location URLs.</p>
-                    <button type="button" onClick={() => void bulkGenerateSlugs()} disabled={bulkTaskRunning} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-sky-800 hover:bg-sky-100 disabled:cursor-wait disabled:opacity-50">
-                      <Icon name="share-2" className="h-3.5 w-3.5" /> Sync Slugs
-                    </button>
-                  </div>
                   <div className="rounded-2xl border border-rose-100 bg-rose-50/50 p-4">
                     <p className="text-xs font-black text-slate-900">Sync YouTube</p>
                     <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Import videos and run the configured indexing flow.</p>
@@ -12533,14 +12525,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Open the verified location feed and its social publishing tools.</p>
                     <button type="button" onClick={() => setActiveTab('social')} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-indigo-800 hover:bg-indigo-100">
                       <Icon name="sparkles" className="h-3.5 w-3.5" /> Open Verified Feed
-                    </button>
-                  </div>
-                  <div className="rounded-2xl border border-sky-100 bg-sky-50/50 p-4">
-                    <p className="text-xs font-black text-slate-900">Create Photo Albums</p>
-                    <p className="mt-1 min-h-8 text-[10px] leading-relaxed text-slate-500">Create location folders in the Supabase Photo Albums bucket.</p>
-                    <button type="button" onClick={() => void createSupabasePhotoAlbums()} disabled={bulkTaskRunning || !places.some((place) => place?.id && String(place?.place_name || '').trim())} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3 py-2.5 text-[9px] font-black uppercase text-sky-800 hover:bg-sky-100 disabled:cursor-wait disabled:opacity-50">
-                      <Icon name={photoAlbumCreationInProgress ? 'refresh-cw' : 'folder-plus'} className={`h-3.5 w-3.5 ${photoAlbumCreationInProgress ? 'animate-spin' : ''}`} />
-                      {photoAlbumCreationInProgress ? 'Creating albums…' : `Create Photo Albums · ${places.filter((place) => place?.id && String(place?.place_name || '').trim()).length}`}
                     </button>
                   </div>
                   <div className="rounded-2xl border border-emerald-100 bg-emerald-50/50 p-4">
