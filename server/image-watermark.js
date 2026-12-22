@@ -1,72 +1,58 @@
 import sharp from 'sharp';
+import { WATERMARK_WORDMARK_PNG } from './image-watermark-wordmark.js';
 
-const WATERMARK_LABEL = 'MY JOURNAL';
+const MAX_IMAGE_PIXELS = 64_000_000;
 
-const WATERMARK_GLYPHS = {
-  M: 'M0.05 0.96V0.04L0.35 0.62L0.65 0.04V0.96',
-  Y: 'M0.05 0.04L0.35 0.5L0.65 0.04M0.35 0.5V0.96',
-  J: 'M0.65 0.04V0.68C0.65 1.02 0.05 1.02 0.05 0.68',
-  O: 'M0.35 0.04C0.12 0.04 0.05 0.2 0.05 0.5C0.05 0.8 0.12 0.96 0.35 0.96C0.58 0.96 0.65 0.8 0.65 0.5C0.65 0.2 0.58 0.04 0.35 0.04Z',
-  U: 'M0.05 0.04V0.7C0.05 1.02 0.65 1.02 0.65 0.7V0.04',
-  R: 'M0.05 0.96V0.04H0.36C0.78 0.04 0.78 0.52 0.36 0.52H0.05M0.35 0.52L0.68 0.96',
-  N: 'M0.05 0.96V0.04L0.65 0.96V0.04',
-  A: 'M0.05 0.96L0.35 0.04L0.65 0.96M0.16 0.64H0.54',
-  L: 'M0.05 0.04V0.96H0.65'
-};
+export async function addMyJournalWatermark(imageBuffer, { resize = null, quality = 88 } = {}) {
+  let pipeline = sharp(imageBuffer, {
+    failOn: 'none',
+    limitInputPixels: MAX_IMAGE_PIXELS
+  }).rotate();
 
-const makeWatermarkSvg = (width, height) => {
-  const glyphHeight = Math.min(44, width * 0.025);
-  const glyphWidth = glyphHeight * 0.7;
-  const letterSpacing = glyphHeight * 0.28;
-  const spaceWidth = glyphHeight * 0.75;
-  const strokeWidth = Math.max(1.1, glyphHeight * 0.1);
-  let labelWidth = 0;
-  const glyphs = [];
-
-  for (const character of WATERMARK_LABEL) {
-    if (character === ' ') {
-      labelWidth += spaceWidth;
-      continue;
-    }
-    glyphs.push(`<path d="${WATERMARK_GLYPHS[character]}" transform="translate(${labelWidth} 0) scale(${glyphHeight})"/>`);
-    labelWidth += glyphWidth + letterSpacing;
-  }
-
-  labelWidth = Math.max(0, labelWidth - letterSpacing);
-  const marginRight = Math.max(4, Math.round(width * 0.035));
-  const marginBottom = Math.max(4, Math.round(height * 0.025));
-  const left = Math.max(0, width - marginRight - labelWidth);
-  const top = Math.max(0, height - marginBottom - glyphHeight);
-  const shadowStrokeWidth = (strokeWidth + 2) / glyphHeight;
-  const foregroundStrokeWidth = strokeWidth / glyphHeight;
-
-  return Buffer.from(`<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
-    <g transform="translate(${left} ${top})" fill="none" stroke-linecap="round" stroke-linejoin="round">
-      <g stroke="#07111c" stroke-opacity="0.82" stroke-width="${shadowStrokeWidth}">${glyphs.join('')}</g>
-      <g stroke="#ffffff" stroke-width="${foregroundStrokeWidth}">${glyphs.join('')}</g>
-    </g>
-  </svg>`);
-};
-
-export async function addMyJournalWatermark(imageBuffer, { resize = null, quality = 90 } = {}) {
-  let pipeline = sharp(imageBuffer).rotate();
   if (resize && Number.isInteger(resize.width) && Number.isInteger(resize.height)) {
     pipeline = pipeline.resize({
       width: resize.width,
       height: resize.height,
-      fit: resize.fit === 'cover' ? 'cover' : 'contain',
-      background: '#fff'
+      fit: resize.fit === 'cover' ? 'cover' : 'inside',
+      withoutEnlargement: resize.fit !== 'cover'
+    });
+  } else {
+    // Match the client gallery's bounded output size and preserve its aspect ratio.
+    pipeline = pipeline.resize({
+      width: 1800,
+      height: 1800,
+      fit: 'inside',
+      withoutEnlargement: true
     });
   }
 
-  const normalizedImage = await pipeline.toBuffer();
-  const metadata = await sharp(normalizedImage).metadata();
-  if (!Number.isInteger(metadata.width) || !Number.isInteger(metadata.height)) {
+  const { data: resizedImage, info } = await pipeline
+    .jpeg({ quality: 90 })
+    .toBuffer({ resolveWithObject: true });
+
+  const { width, height } = info;
+  if (!Number.isInteger(width) || !Number.isInteger(height)) {
     throw new Error('Could not read the image dimensions for watermarking.');
   }
 
-  return sharp(normalizedImage)
-    .composite([{ input: makeWatermarkSvg(metadata.width, metadata.height), top: 0, left: 0 }])
+  // Reuse the exact transparent wordmark asset from the client app. Sizing is
+  // based on image height for landscape shots so it stays equally legible in
+  // portrait and landscape galleries.
+  const watermarkWidth = Math.max(1, Math.round(
+    width > height
+      ? height * (9 / 16) * 0.2
+      : width * 0.2
+  ));
+  const { data: watermark, info: watermarkInfo } = await sharp(WATERMARK_WORDMARK_PNG)
+    .resize({ width: watermarkWidth })
+    .png()
+    .toBuffer({ resolveWithObject: true });
+
+  const left = Math.max(0, width - watermarkInfo.width - Math.round(width * 0.02));
+  const top = Math.max(0, height - watermarkInfo.height - Math.round(height * 0.025));
+
+  return sharp(resizedImage)
+    .composite([{ input: watermark, left, top, blend: 'over' }])
     .jpeg({ quality, mozjpeg: true })
     .toBuffer();
 }

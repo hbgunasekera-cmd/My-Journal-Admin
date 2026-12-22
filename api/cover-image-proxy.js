@@ -102,7 +102,7 @@ async function handler(req, res) {
     const outputBuffer = shouldWatermark
       ? await addMyJournalWatermark(buffer, {
         resize: shouldConvertToJpeg ? { width, height, fit } : null,
-        quality: 90
+        quality: 88
       })
       : shouldConvertToJpeg
       ? await sharp(buffer)
