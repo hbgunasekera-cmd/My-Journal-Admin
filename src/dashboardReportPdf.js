@@ -572,6 +572,10 @@ export const createDashboardReportPdf = ({
   const unclassifiedVisits = Math.max(0, totalVisits - humanVisits.length - automatedVisits.length);
   const networkReviewVisits = visits.filter((visit) => visit.needsNetworkReview).length;
   const infrastructureCityReviewVisits = visits.filter((visit) => visit.isInfrastructureAssociatedLocation).length;
+  const infrastructureCityCounts = makeCounts(
+    visits.filter((visit) => visit.isInfrastructureAssociatedLocation),
+    (visit) => String(visit.city || 'Unknown') + ', ' + String(visit.country || 'Unknown')
+  );
   const trend = buildTrend(visits, periodType, rangeStart);
   const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
   const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => String(visit.city) + ', ' + String(visit.country || 'Unknown'));
@@ -696,7 +700,16 @@ export const createDashboardReportPdf = ({
     { key: 'unclassified', label: 'Unclassified / review', color: COLORS.gray },
     { key: 'total', label: 'Total', color: COLORS.navy }
   ], MARGIN, y, CONTENT_WIDTH);
-  drawWrapped('Automated includes recognized crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions. Unclassified/review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending ASN confirmation. City alone is not proof of automation.', MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 3);
+  const reviewCitySummary = infrastructureCityCounts.slice(0, 4)
+    .map((entry) => entry.label + ' (' + number(entry.count) + ')')
+    .join('; ');
+  const reviewNote = [
+    'Automated includes recognized crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions.',
+    'Unclassified/review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending ASN confirmation.',
+    'Network-review visits: ' + number(networkReviewVisits) + '. Unresolved infrastructure city hints: ' + (reviewCitySummary || 'none') + '.',
+    'City alone is not proof of automation; these visits are excluded from Human until available network evidence clears the location hint.'
+  ].join(' ');
+  drawWrapped(reviewNote, MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 4);
 
   // Page 3: category chart uses the requested content colors and human-classified visits only.
   y = beginPage('Visits by category', 'Article, gallery, and video counts include human-classified traffic only');
