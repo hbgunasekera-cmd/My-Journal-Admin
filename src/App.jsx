@@ -8764,6 +8764,15 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       }))
       .sort((a, b) => b.visits - a.visits || a.country.localeCompare(b.country));
 
+    const getSortedMetrics = (data, keyOrFn) => {
+      const counts = data.reduce((acc, item) => {
+        const val = typeof keyOrFn === 'function' ? keyOrFn(item) : (item[keyOrFn] || 'Unknown');
+        acc[val] = (acc[val] || 0) + 1;
+        return acc;
+      }, {});
+      return Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    };
+
     const latestMetrics = parsedData.length > 0 ? parsedData[parsedData.length - 1] : null;
     const infrastructureReviewVisits = parsedData.filter((visit) => visit.isInfrastructureAssociatedLocation);
     const infrastructureReviewLocations = getSortedMetrics(
@@ -8774,15 +8783,6 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       const timestamp = Date.parse(visit?.created_at || '');
       return Number.isFinite(timestamp) && (earliest === null || timestamp < earliest) ? timestamp : earliest;
     }, null);
-
-    const getSortedMetrics = (data, keyOrFn) => {
-      const counts = data.reduce((acc, item) => {
-        const val = typeof keyOrFn === 'function' ? keyOrFn(item) : (item[keyOrFn] || 'Unknown');
-        acc[val] = (acc[val] || 0) + 1;
-        return acc;
-      }, {});
-      return Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    };
 
     // Aggregate location metrics by the FK first so duplicate place names stay distinct.
     const aggregateLocationData = (dataset, includeShareTypes = false) => {
