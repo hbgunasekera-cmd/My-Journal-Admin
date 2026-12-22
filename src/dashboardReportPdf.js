@@ -570,6 +570,8 @@ export const createDashboardReportPdf = ({
   const humanVisits = visits.filter((visit) => visit.isHuman);
   const automatedVisits = visits.filter((visit) => visit.isBot);
   const unclassifiedVisits = Math.max(0, totalVisits - humanVisits.length - automatedVisits.length);
+  const networkReviewVisits = visits.filter((visit) => visit.needsNetworkReview).length;
+  const infrastructureCityReviewVisits = visits.filter((visit) => visit.isInfrastructureAssociatedLocation).length;
   const trend = buildTrend(visits, periodType, rangeStart);
   const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
   const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => String(visit.city) + ', ' + String(visit.country || 'Unknown'));
@@ -643,16 +645,16 @@ export const createDashboardReportPdf = ({
   const cardWidth = (CONTENT_WIDTH - cardGap * 3) / 4;
   [
     ['Visits', totalVisits, COLORS.blue],
-    ['Human', humanVisits.length, COLORS.teal],
+    ['Human-classified', humanVisits.length, COLORS.teal],
     ['Automated', automatedVisits.length, COLORS.orange],
-    ['Unclassified', unclassifiedVisits, COLORS.gray]
+    ['Unclassified / review', unclassifiedVisits, COLORS.gray]
   ].forEach((metric, index) => metricCard(MARGIN + index * (cardWidth + cardGap), y, cardWidth, metric[0], metric[1], metric[2]));
   y += 75;
   y = heading('What stands out', MARGIN, y);
   const insights = [
-    totalVisits ? 'Traffic classification: ' + maxHumanPercent + '% human (' + number(humanVisits.length) + '), ' + number(automatedVisits.length) + ' automated, and ' + number(unclassifiedVisits) + ' unclassified visits.' : 'No website visit records were found for this reporting period.',
-    leadingCountry ? 'Leading human audience country: ' + leadingCountry.label + ' (' + number(leadingCountry.count) + ' visits).' : 'No human visits had a country recorded.',
-    leadingCategory && leadingCategory.count ? 'Most visited tracked content: ' + leadingCategory.label + ' (' + number(leadingCategory.count) + ' human visits across articles, galleries, and videos).' : 'No human visits matched the tracked article, gallery, or video routes.'
+    totalVisits ? 'Traffic classification: ' + maxHumanPercent + '% human-classified visits (' + number(humanVisits.length) + '), ' + number(automatedVisits.length) + ' automated, and ' + number(unclassifiedVisits) + ' unclassified or review visits.' + (networkReviewVisits > 0 ? ' Includes ' + number(networkReviewVisits) + ' network-review visits (' + number(infrastructureCityReviewVisits) + ' city hints).' : '') : 'No website visit records were found for this reporting period.',
+    leadingCountry ? 'Leading human-classified visit country: ' + leadingCountry.label + ' (' + number(leadingCountry.count) + ' visits).' : 'No human-classified visits had a country recorded.',
+    leadingCategory && leadingCategory.count ? 'Most visited tracked content: ' + leadingCategory.label + ' (' + number(leadingCategory.count) + ' human-classified visits across articles, galleries, and videos).' : 'No human-classified visits matched the tracked article, gallery, or video routes.'
   ];
   insights.forEach((insight, index) => {
     rect(MARGIN, y, CONTENT_WIDTH, 43, index % 2 ? '#f7f9fc' : '#f0f6fb');
@@ -677,33 +679,33 @@ export const createDashboardReportPdf = ({
   y += 55;
   rect(MARGIN, y, CONTENT_WIDTH, 73, '#f7f9fc');
   text(MARGIN + 12, y + 10, 'How to read this report', 8, COLORS.navy, 'F2');
-  drawWrapped('Human and automated classifications follow the dashboard user-agent rules; unknown signatures remain unclassified. Geography includes human-classified visits only. Content-category counts include human visits to recognized article, gallery, and video paths. Ranked lists show leading items, while detailed visitor or subscriber data is intentionally omitted.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
+  drawWrapped('Human-classified visits require a recognized browser and no automation, hosting, anonymity, or infrastructure-city review signal. Recognized crawler signatures, stored automation flags, webdriver flags, and high-rate sessions count as automated. Hosting ASN signals or infrastructure-associated cities go to review, not Human; a city alone does not prove a bot. Visits are page openings, not unique people. Geography includes human-classified visits only.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
 
   // Page 2: classification trend chart plus a compact, machine-readable exact-count table.
-  y = beginPage('Website traffic over time', 'Distinct colors identify human, automated, and unclassified visits');
+  y = beginPage('Website traffic over time', 'Distinct colors identify human-classified, automated, and review/unclassified visits');
   const classificationSeries = [
-    { key: 'human', label: 'Human', color: COLORS.blue },
+    { key: 'human', label: 'Human-classified', color: COLORS.blue },
     { key: 'automated', label: 'Automated', color: COLORS.orange },
-    { key: 'unclassified', label: 'Unclassified', color: COLORS.gray }
+    { key: 'unclassified', label: 'Unclassified / review', color: COLORS.gray }
   ];
   y = addGroupedChart('Visits by time interval', trend, classificationSeries, MARGIN, y, CONTENT_WIDTH, 167);
   y += 10;
   y = addIntervalTable('Exact values by interval', trend, [
-    { key: 'human', label: 'Human', color: COLORS.blue },
+    { key: 'human', label: 'Human-classified', color: COLORS.blue },
     { key: 'automated', label: 'Automated', color: COLORS.orange },
-    { key: 'unclassified', label: 'Unclassified', color: COLORS.gray },
+    { key: 'unclassified', label: 'Unclassified / review', color: COLORS.gray },
     { key: 'total', label: 'Total', color: COLORS.navy }
   ], MARGIN, y, CONTENT_WIDTH);
-  drawWrapped('Automated includes known bots, crawlers, headless browsers, and declared automation. Unclassified records do not have enough browser evidence to be confidently marked human.', MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 3);
+  drawWrapped('Automated includes recognized crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions. Unclassified/review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending ASN confirmation. City alone is not proof of automation.', MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 3);
 
-  // Page 3: category chart uses the requested content colors and human visits only.
+  // Page 3: category chart uses the requested content colors and human-classified visits only.
   y = beginPage('Visits by category', 'Article, gallery, and video counts include human-classified traffic only');
   const categorySeries = [
     { key: 'article', label: 'Article', color: COLORS.amber },
     { key: 'gallery', label: 'Gallery', color: COLORS.orange },
     { key: 'video', label: 'Video', color: COLORS.red }
   ];
-  y = addGroupedChart('Human visits by category over time', trend, categorySeries, MARGIN, y, CONTENT_WIDTH, 185);
+  y = addGroupedChart('Human-classified visits by category over time', trend, categorySeries, MARGIN, y, CONTENT_WIDTH, 185);
   y += 18;
   y = heading('Category totals', MARGIN, y);
   const catRows = [
@@ -730,7 +732,7 @@ export const createDashboardReportPdf = ({
     text(PAGE_WIDTH - MARGIN - 43, y, number(entry.count), 8, COLORS.ink, 'F2');
     y += 18;
   });
-  drawWrapped('Category totals can be lower than total human visits because only recognized content routes are included.', MARGIN, Math.min(y + 4, PAGE_HEIGHT - 54), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 2);
+  drawWrapped('Category totals can be lower than total human-classified visits because only recognized content routes are included.', MARGIN, Math.min(y + 4, PAGE_HEIGHT - 54), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 2);
 
   // QR performance combines the attribution source with the landing route so
   // the three QR entry points remain measurable in every report period.
@@ -791,15 +793,15 @@ export const createDashboardReportPdf = ({
       });
     }
     const qrNoteY = Math.min(y + 6, PAGE_HEIGHT - 65);
-    drawWrapped('Main Page means the Main Site QR landing on /. Gallery means a Location Gallery QR. Random URL is identified by utm_source=scan_qr_random. Other QR covers QR-attributed routes outside those groups. Counts include all visits and show Human, Automated, and Unclassified splits.', MARGIN, qrNoteY, CONTENT_WIDTH, 7.2, COLORS.muted, 10, 4);
+    drawWrapped('Main Page means the Main Site QR landing on /. Gallery means a Location Gallery QR. Random URL is identified by utm_source=scan_qr_random. Other QR covers QR-attributed routes outside those groups. Counts include all visits and show Human-classified, Automated, and Unclassified/review splits.', MARGIN, qrNoteY, CONTENT_WIDTH, 7.2, COLORS.muted, 10, 4);
   }
 
   // Audience profile: ranked summaries are easier to scan than copying every dashboard row.
   y = beginPage('Audience and traffic profile', 'Geography is limited to human-classified visits; other breakdowns describe all logged visits');
   const gap = 24;
   const colWidth = (CONTENT_WIDTH - gap) / 2;
-  let leftY = addRankList('Top countries', countryCounts, MARGIN, y, colWidth, { limit: 8, color: COLORS.orange, note: 'Human visits only' });
-  leftY = addRankList('Top cities', cityCounts, MARGIN, leftY + 5, colWidth, { limit: 8, color: COLORS.amber, note: 'Human visits only; country shown with city' });
+  let leftY = addRankList('Top countries', countryCounts, MARGIN, y, colWidth, { limit: 8, color: COLORS.orange, note: 'Human-classified visits only' });
+  leftY = addRankList('Top cities', cityCounts, MARGIN, leftY + 5, colWidth, { limit: 8, color: COLORS.amber, note: 'Human-classified visits only; country shown with city' });
   let rightY = addRankList('Traffic sources', sourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray] });
   rightY = addRankList('Devices', deviceCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.teal, COLORS.blue, COLORS.purple, COLORS.orange, COLORS.gray] });
   rightY = addRankList('Operating systems', osCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.purple, COLORS.blue, COLORS.green, COLORS.orange, COLORS.gray] });

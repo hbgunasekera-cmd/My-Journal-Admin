@@ -1,5 +1,6 @@
 import { requireTrustedMutation } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { lookupTrafficNetworkIntel } from '../server/traffic-network-intel.js';
 import { getFactContext, getGroundedSources, getResearchPrompt, readText } from './generate-article.js';
 
 const GEMINI_BATCH_MODEL = process.env.GEMINI_BATCH_MODEL || 'gemini-2.5-flash';
@@ -476,6 +477,11 @@ async function handler(req, res) {
   const apiKey = getApiKey();
   const action = req.body?.action;
   try {
+    if (action === 'network-intel') {
+      const result = await lookupTrafficNetworkIntel(req.body?.ips, req.headers['user-agent']);
+      return res.status(200).json(result);
+    }
+
     if (action === 'create') {
       const task = req.body?.task === 'season-guide' ? 'season-guide' : 'article-research';
       if (task === 'season-guide') {
@@ -575,7 +581,7 @@ async function handler(req, res) {
       return res.status(200).json(response);
     }
 
-    return res.status(400).json({ error: 'Batch action must be "create" or "status".' });
+    return res.status(400).json({ error: 'Action must be "create", "status", or "network-intel".' });
   } catch (error) {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600
       ? error.status

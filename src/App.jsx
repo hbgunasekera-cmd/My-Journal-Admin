@@ -431,6 +431,20 @@ const TRAFFIC_BOT_RULES = [
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
 const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
 const TRAFFIC_HOSTING_ORG_PATTERN = /\b(amazon web services|amazon data services|aws|microsoft azure|google cloud|digitalocean|hetzner|ovh(?:cloud)?|vultr|linode|oracle cloud|alibaba cloud|tencent cloud|leaseweb|contabo|scaleway|m247|choopa|equinix metal|ibm cloud)\b/i;
+const TRAFFIC_INFRASTRUCTURE_CITY_HINTS = new Set([
+  'prineville|united states',
+  'boardman|united states',
+  'forest city|united states',
+  'lulea|sweden'
+]);
+
+const normalizeTrafficCityName = (city) => String(city || '')
+  .trim()
+  .toLowerCase()
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
 
 const TRAFFIC_CONTENT_CATEGORY_SERIES = [
   { key: 'article', label: 'Article', color: '#eab308' },
@@ -505,13 +519,25 @@ const getTrafficNetworkSignals = (visit = {}) => {
     visit.is_datacenter,
     visit.is_data_center,
     visit.is_hosting,
-    visit.is_hosting_provider
+    visit.is_hosting_provider,
+    visit.is_hosting_ip
   ].some((value) => readTrafficFlag(value) === true);
-  const asnDetails = visit.asn && typeof visit.asn === 'object' ? visit.asn : {};
-  const networkType = String(
-    visit.network_type || visit.ip_type || visit.connection_type || visit.asn_type || asnDetails.type || ''
-  ).toLowerCase();
-  const hostingType = /\b(hosting|datacenter|data center|cloud provider|server network)\b/.test(networkType);
+  const asnDetails = visit.asn && typeof visit.asn === 'object'
+    ? visit.asn
+    : visit.as && typeof visit.as === 'object'
+      ? visit.as
+      : {};
+  const companyDetails = visit.company && typeof visit.company === 'object' ? visit.company : {};
+  const privacyDetails = visit.privacy && typeof visit.privacy === 'object' ? visit.privacy : {};
+  const networkTypes = [
+    visit.network_type,
+    visit.ip_type,
+    visit.connection_type,
+    visit.asn_type,
+    asnDetails.type,
+    companyDetails.type
+  ].filter((value) => typeof value === 'string').map((value) => value.toLowerCase());
+  const hostingType = networkTypes.some((type) => /\b(hosting|datacenter|data center|cloud provider|server network)\b/.test(type));
   const organization = [
     visit.asn_org,
     visit.asn_organization,
@@ -527,13 +553,36 @@ const getTrafficNetworkSignals = (visit = {}) => {
     typeof visit.asn === 'string' ? visit.asn : '',
     asnDetails.name,
     asnDetails.organization,
-    asnDetails.domain
+    asnDetails.domain,
+    companyDetails.name,
+    companyDetails.domain
   ].filter((value) => typeof value === 'string').join(' ');
 
+  const isAnonymousNetwork = [
+    visit.is_proxy,
+    visit.is_vpn,
+    visit.is_tor,
+    visit.is_relay,
+    visit.is_anonymous,
+    privacyDetails.is_proxy,
+    privacyDetails.is_vpn,
+    privacyDetails.is_tor,
+    privacyDetails.is_relay,
+    privacyDetails.is_anonymous
+  ].some((value) => readTrafficFlag(value) === true);
+  const city = normalizeTrafficCityName(visit.city);
+  const country = normalizeTrafficCountryName(visit.country);
+  const hasEndUserAsnType = networkTypes.some((type) => /^(isp|business|education|government|carrier|mobile)$/i.test(type.trim()));
+  const isInfrastructureAssociatedLocation = TRAFFIC_INFRASTRUCTURE_CITY_HINTS.has(`${city}|${country}`)
+    && !hasEndUserAsnType;
+
   // Geo labels such as city/country are deliberately not network evidence:
-  // cloud infrastructure can be located there, but that alone proves nothing.
+  // these four locations are a cautious review hint only. They do not prove
+  // automation; without matching ASN evidence, keep those visits out of Human.
   return {
-    isHostingNetwork: explicitHostingFlag || hostingType || TRAFFIC_HOSTING_ORG_PATTERN.test(organization)
+    isHostingNetwork: explicitHostingFlag || hostingType || TRAFFIC_HOSTING_ORG_PATTERN.test(organization),
+    isAnonymousNetwork,
+    isInfrastructureAssociatedLocation
   };
 };
 
@@ -601,12 +650,24 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   )?.source || null;
   const webdriverFlag = readTrafficFlag(v.is_webdriver);
   const webdriverSignal = webdriverFlag === true;
-  const declaredAutomation = readTrafficFlag(v.is_bot) === true
+  const verifiedAutomationFlag = [
+    v.is_verified_bot,
+    v.is_verified_crawler,
+    v.verified_bot,
+    v.bot_verified,
+    v.crawler_verified
+  ].some((value) => readTrafficFlag(value) === true);
+  const declaredAutomation = verifiedAutomationFlag
+    || readTrafficFlag(v.is_bot) === true
     || readTrafficFlag(v.is_automated) === true
     || readTrafficFlag(v.is_crawler) === true
     || /\b(bot|crawler|spider|automated|headless|monitoring|scanner)\b/i.test(String(v.traffic_type || v.visitor_type || ''));
   const highRequestRate = behaviorSignals.highRequestRate === true;
-  const { isHostingNetwork } = getTrafficNetworkSignals(v);
+  const networkRecord = behaviorSignals.networkIntel && typeof behaviorSignals.networkIntel === 'object'
+    ? { ...v, ...behaviorSignals.networkIntel }
+    : v;
+  const { isHostingNetwork, isAnonymousNetwork, isInfrastructureAssociatedLocation } = getTrafficNetworkSignals(networkRecord);
+  const needsNetworkReview = isHostingNetwork || isAnonymousNetwork || isInfrastructureAssociatedLocation;
   const isBot = Boolean(detectedBotSource)
     || webdriverSignal
     || declaredAutomation
@@ -614,9 +675,15 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   // The client logger writes this boolean for every page visit. A missing
   // value is not proof of a human visit, so leave legacy/incomplete rows
-  // unclassified unless the stored signal explicitly says false. Hosting ASN
-  // metadata also prevents an automatic human label; location names never do.
-  const isHuman = !isBot && !isHostingNetwork && webdriverFlag === false && recognizedBrowser;
+  // unclassified unless the stored signal explicitly says false. Hosting and
+  // anonymity signals prevent an automatic human label. The explicit city
+  // watchlist below creates a review flag, never an automatic bot verdict.
+  const isHuman = !isBot
+    && !isHostingNetwork
+    && !isAnonymousNetwork
+    && !isInfrastructureAssociatedLocation
+    && webdriverFlag === false
+    && recognizedBrowser;
 
   let source;
   if (normalizedUtmSource === 'scan_qr_random') {
@@ -659,21 +726,43 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
     source = 'Direct';
   }
 
-  const classification = isBot ? 'Automated' : isHuman ? 'Human' : 'Unclassified';
+  const classification = isBot
+    ? 'Automated'
+    : isHuman
+      ? 'Human'
+    : needsNetworkReview
+      ? 'Needs review'
+      : 'Unclassified';
   const classificationEvidence = isBot
-    ? detectedBotSource
-      ? `Verified crawler or automation user-agent: ${detectedBotSource}.`
+    ? verifiedAutomationFlag
+      ? 'The visit carries an explicit verified bot/crawler flag.'
+      : detectedBotSource
+      ? `Recognized crawler or automation user-agent signature: ${detectedBotSource}. This is a signature match, not independent IP verification.`
       : webdriverSignal
         ? 'The browser reported webdriver automation.'
         : highRequestRate
           ? 'This session recorded at least 24 visits within one minute.'
           : 'A stored automation flag identified this visit as automated.'
     : isHostingNetwork
-      ? 'The ASN or network metadata identifies a hosting/cloud provider; this alone does not prove a bot.'
-      : isHuman
-        ? 'Recognized browser, webdriver=false, and no recorded hosting or high-rate signal.'
-        : 'There is not enough browser or automation metadata to confidently classify this visit.';
-  return { source, isBot, isHuman, classification, isHostingNetwork, classificationEvidence };
+      ? 'ASN or network metadata identifies hosting/cloud infrastructure. This alone does not prove a bot, so the visit is kept out of Human.'
+      : isAnonymousNetwork
+        ? 'Network metadata identifies a VPN, proxy, relay, or anonymous network. This does not prove automation, so the visit needs review.'
+        : isInfrastructureAssociatedLocation
+          ? 'This geolocation is associated with data-center infrastructure. City alone is not proof of a bot; ASN and network-owner verification are still needed.'
+          : isHuman
+            ? 'Recognized browser, webdriver=false, and no recorded hosting or high-rate signal.'
+            : 'There is not enough browser or automation metadata to confidently classify this visit.';
+  return {
+    source,
+    isBot,
+    isHuman,
+    classification,
+    isHostingNetwork,
+    isAnonymousNetwork,
+    isInfrastructureAssociatedLocation,
+    needsNetworkReview,
+    classificationEvidence
+  };
 };
 
 const hasVisitMetadataValue = (value) => {
@@ -1774,15 +1863,15 @@ const TrafficComparisonChart = React.memo(({ title, subtitle, data }) => {
           <p className="mt-1 text-[11px] font-medium text-slate-500">{subtitle}</p>
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-bold text-slate-600">
-          <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-blue-400" />Human {humanTotal.toLocaleString()}</span>
+          <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-blue-400" />Human-classified {humanTotal.toLocaleString()}</span>
           <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-purple-400" />Automated {nonHumanTotal.toLocaleString()}</span>
-          <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-slate-400" />Unclassified {unknownTotal.toLocaleString()}</span>
+          <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-slate-400" />Unclassified / review {unknownTotal.toLocaleString()}</span>
           <span className="inline-flex items-center gap-1.5"><i className="h-0.5 w-3 rounded-full bg-green-400" />Total {(humanTotal + nonHumanTotal + unknownTotal).toLocaleString()}</span>
         </div>
       </div>
 
       <div className="relative">
-        <svg className="h-56 w-full overflow-visible sm:h-64" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title}: likely human, automated, and unclassified website visits`}>
+        <svg className="h-56 w-full overflow-visible sm:h-64" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title}: human-classified, automated, and unclassified or review website visits`}>
           {[0, 1, 2, 3, 4].map((tick) => {
             const value = tickStep * tick;
             const y = yFor(value);
@@ -1808,13 +1897,13 @@ const TrafficComparisonChart = React.memo(({ title, subtitle, data }) => {
             return (
               <g key={`${item.key || item.label}-${index}`}>
                 <rect x={humanX} y={humanY} width={barWidth} height={Math.max(0, padding.top + plotHeight - humanY)} rx="3" fill="#60a5fa">
-                  <title>{`${item.tooltipLabel || item.label} · Human: ${item.human} · Automated: ${item.nonHuman} · Unclassified: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
+                  <title>{`${item.tooltipLabel || item.label} · Human-classified: ${item.human} · Automated: ${item.nonHuman} · Unclassified/review: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
                 </rect>
                 <rect x={nonHumanX} y={nonHumanY} width={barWidth} height={Math.max(0, padding.top + plotHeight - nonHumanY)} rx="3" fill="#c084fc">
-                  <title>{`${item.tooltipLabel || item.label} · Human: ${item.human} · Automated: ${item.nonHuman} · Unclassified: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
+                  <title>{`${item.tooltipLabel || item.label} · Human-classified: ${item.human} · Automated: ${item.nonHuman} · Unclassified/review: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
                 </rect>
                 <rect x={unknownX} y={unknownY} width={barWidth} height={Math.max(0, padding.top + plotHeight - unknownY)} rx="3" fill="#94a3b8">
-                  <title>{`${item.tooltipLabel || item.label} · Human: ${item.human} · Automated: ${item.nonHuman} · Unclassified: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
+                  <title>{`${item.tooltipLabel || item.label} · Human-classified: ${item.human} · Automated: ${item.nonHuman} · Unclassified/review: ${item.unknown} · Total: ${item.human + item.nonHuman + item.unknown}`}</title>
                 </rect>
                 {showLabel && (
                   <text x={center} y={height - 13} textAnchor="middle" fill="#64748b" fontSize="10">{item.label}</text>
@@ -2066,6 +2155,8 @@ function App() {
   const [pendingApprovals, setPendingApprovals] = useState([]);
   const [analyticsData, setAnalyticsData] = useState([]);
   const [dashboardTrafficFetchError, setDashboardTrafficFetchError] = useState('');
+  const [trafficNetworkIntel, setTrafficNetworkIntel] = useState({});
+  const [trafficNetworkIntelStatus, setTrafficNetworkIntelStatus] = useState('idle');
   const [allComments, setAllComments] = useState([]);
   const [likesData, setLikesData] = useState([]);
   const [sharesData, setSharesData] = useState([]);
@@ -2083,6 +2174,67 @@ function App() {
     () => getTrafficSessionAutomationSignals(analyticsData),
     [analyticsData]
   );
+
+  useEffect(() => {
+    if (!Array.isArray(analyticsData) || analyticsData.length === 0) {
+      setTrafficNetworkIntelStatus('not-needed');
+      return undefined;
+    }
+
+    const candidateVisits = [...analyticsData]
+      .filter((visit) => getTrafficNetworkSignals(visit).isInfrastructureAssociatedLocation)
+      .sort((left, right) => Date.parse(right?.created_at || '') - Date.parse(left?.created_at || ''));
+    const uniqueIps = [...new Set(candidateVisits
+      .map((visit) => String(visit.ip_address || visit.client_ip || visit.ip || '').trim())
+      .filter(Boolean))];
+    if (uniqueIps.length === 0) {
+      setTrafficNetworkIntelStatus(candidateVisits.length > 0 ? 'no-addresses' : 'not-needed');
+      return undefined;
+    }
+
+    const pendingIps = uniqueIps.filter((ip) => !Object.hasOwn(trafficNetworkIntel, ip));
+    if (pendingIps.length === 0) {
+      setTrafficNetworkIntelStatus('ready');
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setTrafficNetworkIntelStatus('checking');
+    const selectedIps = pendingIps.slice(0, 16);
+    const wasCapped = pendingIps.length > selectedIps.length;
+
+    fetch('/api/gemini-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'network-intel', ips: selectedIps }),
+      signal: controller.signal
+    }).then(async (response) => {
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `ASN lookup failed with HTTP ${response.status}.`);
+      if (cancelled) return;
+      if (payload.configured !== true) {
+        setTrafficNetworkIntelStatus('not-configured');
+        return;
+      }
+      const results = payload.results && typeof payload.results === 'object' ? payload.results : {};
+      setTrafficNetworkIntel((current) => ({ ...current, ...results }));
+      setTrafficNetworkIntelStatus(payload.failed_count > 0 || wasCapped ? 'partial' : 'ready');
+    }).catch((error) => {
+      if (cancelled || error?.name === 'AbortError') return;
+      setTrafficNetworkIntelStatus('error');
+      logClientError(error, {
+        errorType: 'Traffic ASN lookup',
+        source: '/api/gemini-batch',
+        context: { task: 'dashboard-traffic', action: 'asn-lookup', requested_count: selectedIps.length }
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [analyticsData, trafficNetworkIntel]);
 
   // --- UI, Search & Filter States ---
   const [activeTab, setActiveTab] = useState('places');
@@ -8498,7 +8650,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification
-      } = parseUATrafficSource(v, { highRequestRate: trafficSessionAutomationSignals.has(v) });
+      } = parseUATrafficSource(v, {
+        highRequestRate: trafficSessionAutomationSignals.has(v),
+        networkIntel: trafficNetworkIntel[String(v.ip_address || v.client_ip || v.ip || '').trim()]
+      });
 
       // 5. Device and OS Resolution
       let type = 'Desktop';
@@ -8610,6 +8765,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       .sort((a, b) => b.visits - a.visits || a.country.localeCompare(b.country));
 
     const latestMetrics = parsedData.length > 0 ? parsedData[parsedData.length - 1] : null;
+    const infrastructureReviewVisits = parsedData.filter((visit) => visit.isInfrastructureAssociatedLocation);
+    const infrastructureReviewLocations = getSortedMetrics(
+      infrastructureReviewVisits,
+      (visit) => `${String(visit.city || 'Unknown').trim() || 'Unknown'}, ${String(visit.country || 'Unknown').trim() || 'Unknown'}`
+    );
     const firstVisitAt = safeAnalytics.reduce((earliest, visit) => {
       const timestamp = Date.parse(visit?.created_at || '');
       return Number.isFinite(timestamp) && (earliest === null || timestamp < earliest) ? timestamp : earliest;
@@ -8705,6 +8865,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       firstVisitAt,
       totalVisits: parsedData.length,
       humanVisitCount: humanVisits.length,
+      networkReviewCount: parsedData.filter((visit) => visit.needsNetworkReview).length,
+      hostingNetworkVisitCount: parsedData.filter((visit) => visit.isHostingNetwork).length,
+      anonymousNetworkVisitCount: parsedData.filter((visit) => visit.isAnonymousNetwork).length,
+      infrastructureReviewCount: infrastructureReviewVisits.length,
+      infrastructureReviewLocations,
       trafficYearOptions: [...trafficYears].sort((a, b) => b - a),
       defaultTrafficYear: defaultTrafficDate.getFullYear(),
       defaultTrafficMonth: defaultTrafficDate.getMonth() + 1,
@@ -8737,7 +8902,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       videoLikesSummary: aggregateVideoData(safeVideoLikes),
       videoSharesSummary: aggregateVideoData(safeVideoShares)
     };
-  }, [analyticsData, trafficSessionAutomationSignals, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
+  }, [analyticsData, trafficNetworkIntel, trafficSessionAutomationSignals, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
 
   const engagementStats = React.useMemo(() => {
     const dailyByDate = new Map();
@@ -8939,7 +9104,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       });
 
       const visits = filterByPeriod(analyticsData).map((visit) => {
-        const traffic = parseUATrafficSource(visit, { highRequestRate: trafficSessionAutomationSignals.has(visit) });
+        const traffic = parseUATrafficSource(visit, {
+          highRequestRate: trafficSessionAutomationSignals.has(visit),
+          networkIntel: trafficNetworkIntel[String(visit.ip_address || visit.client_ip || visit.ip || '').trim()]
+        });
         const ua = String(visit.user_agent || '').toLowerCase();
         let device = 'Desktop';
         if (/tablet|ipad/.test(ua)) device = 'Tablet';
@@ -11360,7 +11528,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           const trafficEntries = dashboardStats.trafficType || [];
           const realCount = trafficEntries.find(([type]) => type === 'Human')?.[1] || 0;
           const calculatedTotal = trafficEntries.reduce((acc, [, count]) => acc + count, 0);
-          const verifiedPercentage = calculatedTotal > 0
+          const humanClassifiedPercentage = calculatedTotal > 0
             ? Math.min(Math.round((realCount / calculatedTotal) * 100), 100)
             : 0;
 
@@ -11404,10 +11572,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                     <div className={SUMMARY_DIVIDER_CLASS} />
 
-                    <div className="flex items-center gap-1.5 cursor-help group" title="Verified persons">
+                    <div className="flex items-center gap-1.5 cursor-help group" title="Human-classified share of logged page visits; this is not a count of unique people">
                       <Icon name="check-circle" className="w-4 h-4 text-emerald-400 group-hover:scale-110 transition-transform" />
                       <span className="text-emerald-400 font-black italic text-[11px]">
-                        {verifiedPercentage}%
+                        {humanClassifiedPercentage}%
                       </span>
                     </div>
                   </div>
@@ -11596,11 +11764,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       </p>
                       <div className="space-y-2">
                         {(dashboardStats.trafficType || []).map(([type, count]) => {
-                          const isLatestTraffic =
-                            dashboardStats.latest &&
-                            ((dashboardStats.latest.isBot && type === 'Automated') ||
-                              (dashboardStats.latest.isHuman && type === 'Human') ||
-                              (!dashboardStats.latest.isBot && !dashboardStats.latest.isHuman && type === 'Unclassified'));
+                          const isLatestTraffic = dashboardStats.latest?.classification === type;
 
                           return (
                             <div
@@ -11609,12 +11773,20 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                             >
                               <span
                                 title={type === 'Human'
-                                  ? 'Recognized browser, webdriver=false, and no recorded hosting ASN or high-rate session signal.'
+                                  ? 'Recognized browser, webdriver=false, and no recorded automation, hosting, anonymity, or infrastructure-location review signal.'
                                   : type === 'Automated'
-                                    ? 'Known crawler/automation evidence or a session rate of at least 24 visits per minute.'
-                                    : 'Includes incomplete browser evidence and identified hosting/cloud networks. A cloud location alone is not treated as proof of a bot.'}
+                                    ? 'Crawler or automation signature, webdriver flag, declared automation signal, or at least 24 visits in one minute.'
+                                    : type === 'Needs review'
+                                      ? 'Hosting/anonymous ASN metadata or a visit from a known infrastructure-associated city. These visits are not called bots without stronger evidence.'
+                                      : 'Incomplete browser or network evidence; not enough information to confidently call the visit Human or Automated.'}
                                 className={
-                                  type === 'Human' ? 'text-emerald-400' : type === 'Unclassified' ? 'text-slate-300' : 'text-rose-400'
+                                  type === 'Human'
+                                    ? 'text-emerald-400'
+                                    : type === 'Needs review'
+                                      ? 'text-amber-300'
+                                      : type === 'Unclassified'
+                                        ? 'text-slate-300'
+                                        : 'text-rose-400'
                                 }
                               >
                                 {type}
@@ -11632,6 +11804,25 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           );
                         })}
                       </div>
+                      {dashboardStats.infrastructureReviewCount > 0 && (
+                        <div className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/10 px-2.5 py-2 text-[9px] leading-relaxed text-amber-100">
+                          <p className="font-black uppercase tracking-wide">Infrastructure city review · {dashboardStats.infrastructureReviewCount.toLocaleString()} visits</p>
+                          <p className="mt-0.5 text-amber-100/80">
+                            {dashboardStats.infrastructureReviewLocations.slice(0, 4).map(([location, count]) => `${location} (${count.toLocaleString()})`).join(' · ')}
+                          </p>
+                          <p className="mt-1 text-amber-100/70">City is only a risk hint, not bot proof. {trafficNetworkIntelStatus === 'checking'
+                            ? 'Checking the associated IPs against ASN data…'
+                            : trafficNetworkIntelStatus === 'no-addresses'
+                              ? 'No source IP was logged for these visits, so ASN lookup cannot run; they remain in review.'
+                            : trafficNetworkIntelStatus === 'not-configured'
+                              ? 'ASN lookup is not configured; these visits remain in review.'
+                              : trafficNetworkIntelStatus === 'error'
+                                ? 'ASN lookup failed; these visits remain in review.'
+                                : trafficNetworkIntelStatus === 'partial'
+                                  ? 'Some ASN lookups were unavailable; unresolved visits remain in review.'
+                                  : 'Hosting or anonymous ASN results remain in review; an ISP ASN can clear the city-only hint.'}</p>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -11641,9 +11832,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
                     <div>
                       <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-orange-600">Visit Geography</p>
-                      <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Where visitors are coming from</h2>
+                      <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Where human-classified visits come from</h2>
                       <p className="mt-1 text-xs font-medium text-slate-500">
-                        Shows likely human browser visits only. Country markers use approximate centers; zoom in to mark the country’s top cities.
+                        Shows visits classified as Human only, not unique people. Country markers use approximate centers; zoom in to mark the country’s top cities.
                       </p>
                     </div>
                     <div className="flex items-center gap-4 rounded-full bg-orange-50 px-4 py-2 text-[10px] font-black uppercase tracking-wide text-orange-900">
@@ -11769,7 +11960,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     <div>
                       <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-green-700">Website Traffic</p>
                       <h2 className="text-2xl font-black italic tracking-tight text-slate-900">Visits over time</h2>
-                      <p className="mt-1 text-xs font-medium text-slate-500">Counts are logged page openings, not unique visitors or sessions. Only recognized browser signatures without automation signals count as likely human; known automation is excluded and unclear records stay separate. These are best-effort user-agent classifications, so they may differ from Google Analytics users and Clarity sessions.</p>
+                      <p className="mt-1 text-xs font-medium text-slate-500">Counts are logged page openings, not unique people. Human requires a recognized browser, webdriver=false, and no automation or network-risk signal. Infrastructure-city records without ASN confirmation stay in review, not Human; a city alone does not prove a bot.</p>
                     </div>
                     <div className="flex flex-wrap items-end gap-2">
                       <label className="grid gap-1 text-[9px] font-black uppercase tracking-wider text-slate-500">
