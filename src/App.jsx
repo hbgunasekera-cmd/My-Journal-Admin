@@ -163,6 +163,17 @@ const buildMyJournalCoverImageUrl = (place) => {
   imageUrl.searchParams.set('v', version);
   return imageUrl.href;
 };
+const buildWatermarkedMyJournalCoverImageUrl = (place) => {
+  const sourceUrl = buildMyJournalCoverImageUrl(place);
+  if (!sourceUrl) return '';
+  const adminOrigin = typeof window !== 'undefined'
+    ? window.location.origin
+    : 'https://my-journal-admin.vercel.app';
+  const proxyUrl = new URL('/api/cover-image-proxy', adminOrigin);
+  proxyUrl.searchParams.set('url', sourceUrl);
+  proxyUrl.searchParams.set('watermark', '1');
+  return proxyUrl.href;
+};
 
 // --- Drag and Drop Engine ---
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
@@ -880,6 +891,22 @@ const createLocationQrJpeg = async (place, destinationUrl, locationDescription =
   context.fillStyle = '#0e7490';
   context.font = '700 18px Arial, sans-serif';
   context.fillText('myjournalview.com', contentCenterX, footerY + footerWebsiteY);
+
+  // Keep generated single and bulk QR JPGs branded too. Their footer is pale,
+  // so use the same tracked wordmark in a dark slate for legibility.
+  const watermarkText = 'MY JOURNAL';
+  context.font = '300 11px Arial, sans-serif';
+  context.textAlign = 'left';
+  context.textBaseline = 'alphabetic';
+  context.fillStyle = '#334155';
+  const watermarkSpacing = 2;
+  const watermarkWidth = context.measureText(watermarkText).width + watermarkSpacing * (watermarkText.length - 1);
+  let watermarkX = logicalWidth - padding - watermarkWidth;
+  const watermarkY = logicalHeight - 16;
+  for (const character of watermarkText) {
+    context.fillText(character, watermarkX, watermarkY);
+    watermarkX += context.measureText(character).width + watermarkSpacing;
+  }
 
   const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.98));
   if (!jpeg || jpeg.type !== 'image/jpeg') throw new Error('The QR image could not be exported as JPEG.');
@@ -2900,13 +2927,15 @@ const REFRESH_INTERVAL_SECONDS = 600;
   const downloadCoverImage = async (imageUrl, locationName) => {
     if (!imageUrl) return;
 
-    // --- FIX: Check if this location's cover image was already downloaded ---
-    if (downloadedImagesRef.current.has(locationName)) {
+    // Avoid duplicate downloads of the same image while still allowing a
+    // changed cover URL for the same location to be downloaded later.
+    const downloadKey = `${locationName}\u0000${imageUrl}`;
+    if (downloadedImagesRef.current.has(downloadKey)) {
       return;
     }
 
     try {
-      const proxyUrl = `/api/cover-image-proxy?url=${encodeURIComponent(imageUrl)}`;
+      const proxyUrl = `/api/cover-image-proxy?watermark=1&url=${encodeURIComponent(imageUrl)}`;
       const response = await fetch(proxyUrl);
 
       if (!response.ok) {
@@ -2946,7 +2975,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       URL.revokeObjectURL(blobUrl);
 
       // --- FIX: Record the successful download to prevent duplicates ---
-      downloadedImagesRef.current.add(locationName);
+      downloadedImagesRef.current.add(downloadKey);
 
     } catch (err) {
       console.error("Download Error:", err.message);
@@ -3167,7 +3196,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     });
   };
 
-  const getLocationPhotoAssets = (place) => {
+  const getGoogleLocationPhotoAssets = (place) => {
     const albumPhotos = getPhotoListFromStoredValue(place?.album_photos);
     const candidates = albumPhotos.map((photo, index) => {
       const url = String(getPhotoUrlFromAlbumEntry(photo) || '').trim();
@@ -3201,6 +3230,22 @@ const REFRESH_INTERVAL_SECONDS = 600;
     getStoredPhotoUrlList(value).filter((url) => !isSupabaseCoverPhotoUrl(url))
   );
 
+  const hasSupabasePhotoAlbumSyncAttempt = (place) => (
+    typeof place?.supabase_album_sync_attempted_at === 'string'
+    && Boolean(place.supabase_album_sync_attempted_at.trim())
+  );
+
+  const getSupabaseLocationPhotoAssets = (place) => getSupabaseGalleryPhotoUrls(place?.supabase_album_photos)
+    .map((url, index) => ({ url, kind: 'gallery', photoNumber: index + 1 }));
+
+  // Follow the client gallery source rule for local/social downloads: use the
+  // Supabase album after an attempt timestamp is recorded, otherwise Google.
+  const getLocationPhotoAssets = (place) => (
+    hasSupabasePhotoAlbumSyncAttempt(place)
+      ? getSupabaseLocationPhotoAssets(place)
+      : getGoogleLocationPhotoAssets(place)
+  );
+
   const isExpectedSupabasePhotoFile = (storedUrl, photo) => {
     const filename = getSupabasePhotoFilename(storedUrl);
     if (!filename) return false;
@@ -3212,7 +3257,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
   };
 
   const isSupabasePhotoAlbumComplete = (place) => {
-    const sourcePhotos = getLocationPhotoAssets(place);
+    const sourcePhotos = getGoogleLocationPhotoAssets(place);
     const supabasePhotoUrls = getSupabaseGalleryPhotoUrls(place?.supabase_album_photos);
     const galleryComplete = sourcePhotos.length === supabasePhotoUrls.length
       && sourcePhotos.every((photo, index) => (
@@ -3319,7 +3364,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       .filter((place) => place?.id && String(place?.place_name || '').trim())
       .map((place) => ({
         place,
-        photos: getLocationPhotoAssets(place),
+        photos: getGoogleLocationPhotoAssets(place),
         coverUrl: normalizeGooglePhotoImageUrl(place?.cover_photo_url)
       }))
       .filter(({ place, photos, coverUrl }) => (
@@ -4274,7 +4319,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       for (let index = 0; index < photos.length; index += 1) {
         const photo = photos[index];
         try {
-          const response = await fetch(`/api/cover-image-proxy?url=${encodeURIComponent(photo.url)}`);
+          const response = await fetch(`/api/cover-image-proxy?watermark=1&url=${encodeURIComponent(photo.url)}`);
           if (!response.ok) {
             let reason = `Image download failed with HTTP ${response.status}.`;
             try {
@@ -5271,7 +5316,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
     const finalDescription = `${locationName} \n\n${shortDesc}\n\n📍Location: ${locationName}\n© Hasitha Gunasekera\n\n${dynamicHashtags}`;
 
-    const publicCoverUrl = buildMyJournalCoverImageUrl(p);
+    const publicCoverUrl = buildWatermarkedMyJournalCoverImageUrl(p);
     const pinterestUrl = `https://www.pinterest.com/pin/create/button/?url=${encodeURIComponent(shareUrl)}&media=${encodeURIComponent(publicCoverUrl)}&description=${encodeURIComponent(finalDescription)}`;
 
     const popup = window.open(pinterestUrl, '_blank', 'width=750,height=600');
@@ -5324,7 +5369,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       console.error("Flipboard clipboard failure", err);
     }
 
-    const targetUrl = p.cover_photo_url || shareLink;
+    const targetUrl = buildWatermarkedMyJournalCoverImageUrl(p) || shareLink;
     const flipboardUrl = `https://share.flipboard.com/bookmarklet/popout?v=2` +
       `&url=${encodeURIComponent(targetUrl)}` +
       `&title=${generateCleanSlug(locationName)}`;
@@ -5457,7 +5502,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       await navigator.clipboard.writeText(clipboardText);
 
-      const proxyUrl = `/api/cover-image-proxy?url=${encodeURIComponent(p.cover_photo_url)}`;
+      const proxyUrl = `/api/cover-image-proxy?watermark=1&url=${encodeURIComponent(p.cover_photo_url)}`;
       const response = await fetch(proxyUrl);
 
       if (!response.ok) {
@@ -6047,7 +6092,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       || coverPhotoUploadInProgressRef.current) return;
 
     const hasPendingAlbum = places.some((place) => (
-      (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
+      (getGoogleLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
       && !isSupabasePhotoAlbumComplete(place)
     ));
     if (!hasPendingAlbum) return;
@@ -7855,7 +7900,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         autoPhotoAlbumSyncSlotRef.current = null;
       }
       if (publishedAlbumReady
-        && (getLocationPhotoAssets(publishedPlace).length > 0 || normalizeGooglePhotoImageUrl(publishedPlace.cover_photo_url))) {
+        && (getGoogleLocationPhotoAssets(publishedPlace).length > 0 || normalizeGooglePhotoImageUrl(publishedPlace.cover_photo_url))) {
         void transferGooglePhotosToSupabase([publishedPlace], { automatic: true });
       }
       return true;
@@ -7991,7 +8036,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       // direct access to a Google Photos or Supabase Storage URL.
       let emailCoverImageUrl = '';
       if (locationData.cover_photo_url) {
-        emailCoverImageUrl = buildMyJournalCoverImageUrl(locationData);
+        emailCoverImageUrl = buildWatermarkedMyJournalCoverImageUrl(locationData);
       }
 
       const locationName = locationData.place_name || 'Remote Target Location';
@@ -9714,14 +9759,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
   const photoTransferLocationCount = places.filter((place) => (
     place?.id
     && String(place?.place_name || '').trim()
-    && (getLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
+    && (getGoogleLocationPhotoAssets(place).length > 0 || normalizeGooglePhotoImageUrl(place?.cover_photo_url))
     && !isSupabasePhotoAlbumComplete(place)
   )).length;
   const photoAlbumSyncLastPlace = places.find((place) => (
     String(place?.id || '') === String(photoAlbumSyncStatus?.last_location_id || '')
   )) || null;
   const photoAlbumSyncLastPlaceSourcePhotos = photoAlbumSyncLastPlace
-    ? getLocationPhotoAssets(photoAlbumSyncLastPlace)
+    ? getGoogleLocationPhotoAssets(photoAlbumSyncLastPlace)
     : [];
   const photoAlbumSyncLastPlaceGalleryUrls = photoAlbumSyncLastPlace
     ? getSupabaseGalleryPhotoUrls(photoAlbumSyncLastPlace.supabase_album_photos)
@@ -9989,7 +10034,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               await notifySubscribersOnCompletion({ ...p, status: 'done' });
 
                               // A completed location with saved Google Photos URLs is backed up immediately.
-                              if (getLocationPhotoAssets(p).length > 0 || normalizeGooglePhotoImageUrl(p.cover_photo_url)) {
+                              if (getGoogleLocationPhotoAssets(p).length > 0 || normalizeGooglePhotoImageUrl(p.cover_photo_url)) {
                                 await transferGooglePhotosToSupabase([{ ...p, status: 'done' }]);
                               }
                             }

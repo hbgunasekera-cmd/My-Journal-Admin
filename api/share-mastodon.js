@@ -1,5 +1,6 @@
 import { fetchTrustedImage, requireTrustedMutation } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { addMyJournalWatermark } from '../server/image-watermark.js';
 
 async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -21,9 +22,10 @@ async function handler(req, res) {
     let mediaIds = [];
     if (coverImageUrl) {
       try {
-        const { buffer, contentType } = await fetchTrustedImage(coverImageUrl);
+        const { buffer } = await fetchTrustedImage(coverImageUrl);
+        const watermarkedBuffer = await addMyJournalWatermark(buffer);
         const formData = new FormData();
-        formData.append('file', new Blob([buffer], { type: contentType }), 'cover');
+        formData.append('file', new Blob([watermarkedBuffer], { type: 'image/jpeg' }), 'cover.jpg');
         formData.append('description', `Scenic view of ${String(locationName || 'my journal entry').slice(0, 500)}`);
 
         const mediaUpload = await fetch('https://mastodon.social/api/v1/media', {

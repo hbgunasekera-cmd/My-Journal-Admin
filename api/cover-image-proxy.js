@@ -1,5 +1,6 @@
 import { fetchTrustedImage, validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging, writeAdminErrorLog } from '../server/error-logger.js';
+import { addMyJournalWatermark } from '../server/image-watermark.js';
 import sharp from 'sharp';
 
 const getGoogleImageAlternateUrl = (value) => {
@@ -97,7 +98,13 @@ async function handler(req, res) {
       ? requestedHeight
       : 1080;
     const fit = req.query?.fit === 'cover' ? 'cover' : 'contain';
-    const outputBuffer = shouldConvertToJpeg
+    const shouldWatermark = req.query?.watermark === '1';
+    const outputBuffer = shouldWatermark
+      ? await addMyJournalWatermark(buffer, {
+        resize: shouldConvertToJpeg ? { width, height, fit } : null,
+        quality: 90
+      })
+      : shouldConvertToJpeg
       ? await sharp(buffer)
         .rotate()
         .resize({
@@ -111,9 +118,9 @@ async function handler(req, res) {
         .toBuffer()
       : buffer;
 
-    res.setHeader('Content-Type', shouldConvertToJpeg ? 'image/jpeg' : contentType);
+    res.setHeader('Content-Type', shouldConvertToJpeg || shouldWatermark ? 'image/jpeg' : contentType);
     res.setHeader('Content-Length', outputBuffer.length);
-    if (shouldConvertToJpeg) res.setHeader('Content-Disposition', 'inline; filename="cover.jpg"');
+    if (shouldConvertToJpeg || shouldWatermark) res.setHeader('Content-Disposition', 'inline; filename="cover.jpg"');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
     if (req.method === 'HEAD') return res.status(200).end();

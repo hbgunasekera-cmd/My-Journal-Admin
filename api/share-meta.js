@@ -4,6 +4,7 @@ import { TwitterApi } from 'twitter-api-v2';
 import { fetchTrustedImage, requireTrustedMutation, validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
 import { buildPublicGalleryCoverProxyUrlFromLink } from '../server/public-image-proxy.js';
+import { addMyJournalWatermark, buildWatermarkedCoverProxyUrl } from '../server/image-watermark.js';
 
 async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -54,8 +55,11 @@ async function handler(req, res) {
     try {
       let mediaId;
       if (imageUrl) {
-        const { buffer, contentType } = await fetchTrustedImage(imageUrl);
-        mediaId = await client.v1.uploadMedia(buffer, { mimeType: contentType });
+        const publicGalleryImageUrl = buildPublicGalleryCoverProxyUrlFromLink(link, imageUrl);
+        if (!publicGalleryImageUrl) throw new Error('A valid My Journal gallery image is required.');
+        const { buffer } = await fetchTrustedImage(publicGalleryImageUrl);
+        const watermarkedBuffer = await addMyJournalWatermark(buffer);
+        mediaId = await client.v1.uploadMedia(watermarkedBuffer, { mimeType: 'image/jpeg' });
       }
 
       const fullStatus = `${text.trim()}\n\n🔗 Web: ${parsedLink.href}\n\n#MyJournal #SriLanka #Travel`;
@@ -112,6 +116,10 @@ async function handler(req, res) {
     if (!unblockableImageUrl) {
       return res.status(400).json({ error: 'A valid My Journal gallery link is required for the image preview.' });
     }
+    const watermarkedImageUrl = buildWatermarkedCoverProxyUrl(unblockableImageUrl);
+    if (!watermarkedImageUrl) {
+      return res.status(503).json({ error: 'The watermarked My Journal cover proxy is unavailable.' });
+    }
 
     // ==========================================
     // INSTAGRAM ROUTE (Dynamic Architecture Router)
@@ -149,7 +157,7 @@ async function handler(req, res) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          image_url: unblockableImageUrl,
+          image_url: watermarkedImageUrl,
           caption: text,
           access_token: ACCESS_TOKEN
         })
@@ -183,7 +191,7 @@ async function handler(req, res) {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                image_url: unblockableImageUrl,
+                image_url: watermarkedImageUrl,
                 caption: text,
                 access_token: ACCESS_TOKEN
               })
@@ -252,7 +260,7 @@ async function handler(req, res) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           media_type: 'IMAGE',
-          image_url: unblockableImageUrl,
+          image_url: watermarkedImageUrl,
           text: text,
           access_token: ACCESS_TOKEN
         })
@@ -282,7 +290,7 @@ async function handler(req, res) {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 media_type: 'IMAGE',
-                image_url: unblockableImageUrl,
+                image_url: watermarkedImageUrl,
                 text: text,
                 access_token: ACCESS_TOKEN
               })

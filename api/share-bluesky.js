@@ -1,6 +1,7 @@
 import { BskyAgent, RichText } from '@atproto/api';
 import { fetchTrustedImage, requireTrustedMutation } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
+import { addMyJournalWatermark } from '../server/image-watermark.js';
 
 async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -28,8 +29,9 @@ async function handler(req, res) {
     let imageBlob = null;
     if (coverImageUrl) {
       try {
-        const { buffer, contentType } = await fetchTrustedImage(coverImageUrl);
-        const uploadResponse = await agent.uploadBlob(buffer, { encoding: contentType });
+        const { buffer } = await fetchTrustedImage(coverImageUrl);
+        const watermarkedBuffer = await addMyJournalWatermark(buffer);
+        const uploadResponse = await agent.uploadBlob(watermarkedBuffer, { encoding: 'image/jpeg' });
         if (uploadResponse.success) imageBlob = uploadResponse.data.blob;
       } catch (imageError) {
         console.warn('Bluesky image attachment was skipped:', imageError.message);
