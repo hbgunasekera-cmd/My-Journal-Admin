@@ -91,13 +91,13 @@ async function handler(req, res) {
     const shouldConvertToJpeg = req.query?.format === 'jpeg';
     const requestedWidth = Number.parseInt(req.query?.width, 10);
     const requestedHeight = Number.parseInt(req.query?.height, 10);
-    const width = Number.isInteger(requestedWidth) && requestedWidth >= 128 && requestedWidth <= 1600
+    const width = Number.isInteger(requestedWidth) && requestedWidth >= 128 && requestedWidth <= 5000
       ? requestedWidth
       : 1080;
-    const height = Number.isInteger(requestedHeight) && requestedHeight >= 128 && requestedHeight <= 1600
+    const height = Number.isInteger(requestedHeight) && requestedHeight >= 128 && requestedHeight <= 5000
       ? requestedHeight
       : 1080;
-    const fit = req.query?.fit === 'cover' ? 'cover' : 'contain';
+    const fit = ['cover', 'inside'].includes(req.query?.fit) ? req.query.fit : 'contain';
     const shouldWatermark = req.query?.watermark === '1';
     const outputBuffer = shouldWatermark
       ? await addMyJournalWatermark(buffer, {
@@ -111,6 +111,7 @@ async function handler(req, res) {
           width,
           height,
           fit,
+          withoutEnlargement: fit === 'inside',
           background: '#fff'
         })
         .flatten({ background: '#fff' })

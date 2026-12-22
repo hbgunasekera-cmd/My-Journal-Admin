@@ -5502,7 +5502,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       await navigator.clipboard.writeText(clipboardText);
 
-      const proxyUrl = `/api/cover-image-proxy?watermark=1&url=${encodeURIComponent(p.cover_photo_url)}`;
+      const proxyUrl = `/api/cover-image-proxy?format=jpeg&width=5000&height=5000&fit=inside&url=${encodeURIComponent(p.cover_photo_url)}`;
       const response = await fetch(proxyUrl);
 
       if (!response.ok) {
