@@ -4,6 +4,9 @@ import { writeAdminErrorLog } from './error-logger.js';
 
 const MAX_LOOKUPS_PER_REQUEST = 16;
 const LOOKUP_CONCURRENCY = 4;
+const LOOKUP_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const LOOKUP_CACHE_MAX_ENTRIES = 2_000;
+const lookupCache = new Map();
 
 const getToken = () => process.env.IPINFO_TOKEN || process.env.IPINFO_API_TOKEN || '';
 
@@ -21,7 +24,7 @@ const normalizeReferer = (value) => {
 const requestJson = async (url, token, referer) => {
   const response = await fetch(url, {
     headers: {
-      Authorization: `Bearer ${token}`,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       Accept: 'application/json',
       ...(referer ? { Referer: referer } : {})
     },
@@ -33,6 +36,31 @@ const requestJson = async (url, token, referer) => {
     throw error;
   }
   return response.json();
+};
+
+const lookupIpPublic = async (ip, referer) => {
+  // IPinfo's legacy public endpoint returns basic ASN ownership without a
+  // token. Its shared 1,000-request daily limit makes a configured token the
+  // preferred path, while this fallback keeps review functional in Vercel.
+  const data = await requestJson(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, '', referer);
+  const organization = typeof data?.org === 'string' ? data.org.trim() : '';
+  const asn = organization.match(/\bAS\d+\b/i)?.[0]?.toUpperCase() || null;
+  const name = organization.replace(/^AS\d+\s*/i, '').trim() || null;
+  return {
+    asn,
+    asn_org: name,
+    asn_domain: null,
+    asn_type: null,
+    as: asn ? { asn, name } : null,
+    // The public response does not provide reliable hosting or privacy flags.
+    is_hosting: null,
+    is_anonymous: null,
+    is_proxy: null,
+    is_vpn: null,
+    is_tor: null,
+    is_relay: null,
+    lookup_source: 'ipinfo-public'
+  };
 };
 
 const isPinterestCrawlerDomain = (hostname) => {
@@ -70,6 +98,7 @@ const verifyPinterestCrawlerIp = async (ip) => {
 };
 
 const lookupIp = async (ip, token, referer) => {
+  if (!token) return lookupIpPublic(ip, referer);
   try {
     const data = await requestJson(`https://api.ipinfo.io/lookup/${encodeURIComponent(ip)}`, token, referer);
     const as = data?.as && typeof data.as === 'object' ? data.as : {};
@@ -85,7 +114,8 @@ const lookupIp = async (ip, token, referer) => {
       is_proxy: data?.is_proxy === true || privacy.is_proxy === true,
       is_vpn: data?.is_vpn === true || privacy.is_vpn === true,
       is_tor: data?.is_tor === true || privacy.is_tor === true,
-      is_relay: data?.is_relay === true || privacy.is_relay === true
+      is_relay: data?.is_relay === true || privacy.is_relay === true,
+      lookup_source: 'ipinfo-token'
     };
   } catch (coreError) {
     // Lite can still provide ASN owner/domain on tokens that do not include
@@ -109,14 +139,31 @@ const lookupIp = async (ip, token, referer) => {
       is_proxy: null,
       is_vpn: null,
       is_tor: null,
-      is_relay: null
+      is_relay: null,
+      lookup_source: 'ipinfo-token'
     };
   }
 };
 
+const lookupIpCached = async (ip, token, referer) => {
+  const now = Date.now();
+  const cached = lookupCache.get(ip);
+  if (cached && cached.expiresAt > now) return cached.value;
+  if (cached) lookupCache.delete(ip);
+
+  const value = await lookupIp(ip, token, referer);
+  if (value) {
+    lookupCache.set(ip, { value, expiresAt: now + LOOKUP_CACHE_TTL_MS });
+    if (lookupCache.size > LOOKUP_CACHE_MAX_ENTRIES) {
+      const oldestKey = lookupCache.keys().next().value;
+      if (oldestKey) lookupCache.delete(oldestKey);
+    }
+  }
+  return value;
+};
+
 export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
   const token = getToken();
-  if (!token) return { configured: false, results: {} };
   const referer = normalizeReferer(origin)
     || normalizeReferer(process.env.IPINFO_REFERER)
     || normalizeReferer(process.env.PUBLIC_APP_URL)
@@ -140,7 +187,7 @@ export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
       const ip = ips[index];
       let ipResult = null;
       try {
-        ipResult = await lookupIp(ip, token, referer);
+        ipResult = await lookupIpCached(ip, token, referer);
       } catch (error) {
         failedCount += 1;
         const status = Number.isInteger(error?.status) ? String(error.status) : 'network';
@@ -172,13 +219,15 @@ export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
         action: 'asn-lookup',
         failed_count: failedCount,
         requested_count: submittedIps.length,
-        provider_statuses: statusSummary || 'invalid IP address'
+        provider_statuses: statusSummary || 'invalid IP address',
+        provider: token ? 'ipinfo-token' : 'ipinfo-public'
       }
     });
   }
 
   return {
     configured: true,
+    provider: token ? 'ipinfo-token' : 'ipinfo-public',
     results,
     failed_count: failedCount,
     failure_statuses: Object.fromEntries(failureStatuses),

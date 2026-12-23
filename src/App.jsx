@@ -11981,6 +11981,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               : trafficNetworkIntelStatus === 'partial'
                                 ? 'Some ASN lookups were unavailable. Unresolved visits remain in review.'
                                 : 'Network ownership adds context but does not attribute a platform. Pinterest crawler labels require reverse and forward DNS verification.'}
+                      {Object.values(trafficNetworkIntel).some((intel) => intel?.lookup_source === 'ipinfo-public') && (
+                        <p className="mt-2 text-xs text-amber-800">
+                          Using IPinfo public ASN data. Hosting and privacy flags are unavailable on this fallback, and its 1,000-request daily limit is shared; configure IPINFO_TOKEN server-side for expanded network signals.
+                        </p>
+                      )}
                       {trafficNetworkIntelStatus === 'error' && (
                         <button
                           type="button"

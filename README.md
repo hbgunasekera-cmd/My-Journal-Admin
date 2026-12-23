@@ -19,6 +19,8 @@ Keep `ARTICLE_KEY` server-side. The local Vite API handler and deployed `/api/ge
 
 Other API integrations are configured with the server-side environment variables read by files under `api/`.
 
+Dashboard ASN review works without a provider token through IPinfo's public lookup (shared limit: 1,000 requests per day; owner/ASN only). This project's Vercel environments now have `IPINFO_TOKEN` configured for the higher-volume lookup. Add the same server-side variable to `.env.local` for local development; never expose it through a `VITE_` variable.
+
 ## Error logging
 
 Browser runtime errors, unhandled promise rejections, and React render errors are inserted directly into `public.error_logs` with `reporter = 'Admin'`; server-side API failures are written with a privileged Supabase key, and the separate client app can continue writing `reporter = 'Client'`. The Dashboard Error Logs tab reads and clears rows through the public Supabase API. Apply the migrations in `supabase/migrations/` in the Supabase SQL editor, then configure `SUPABASE_SERVICE_ROLE_KEY` or `SUPABASE_SECRET_KEY` in `.env.local` for local development and in Vercel (Production, Preview, and Development as needed). The existing `VITE_SUPABASE_URL` is used for the project URL; `SUPABASE_URL` can be set instead. Keep privileged keys server-only and never add a `VITE_` prefix.
