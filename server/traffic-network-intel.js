@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import dns from 'node:dns/promises';
 import { writeAdminErrorLog } from './error-logger.js';
 
 const MAX_LOOKUPS_PER_REQUEST = 16;
@@ -6,9 +7,24 @@ const LOOKUP_CONCURRENCY = 4;
 
 const getToken = () => process.env.IPINFO_TOKEN || process.env.IPINFO_API_TOKEN || '';
 
-const requestJson = async (url, token) => {
+const normalizeReferer = (value) => {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const referer = new URL(value.trim());
+    if (!['http:', 'https:'].includes(referer.protocol)) return null;
+    return `${referer.origin}/`;
+  } catch {
+    return null;
+  }
+};
+
+const requestJson = async (url, token, referer) => {
   const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      ...(referer ? { Referer: referer } : {})
+    },
     signal: AbortSignal.timeout(8_000)
   });
   if (!response.ok) {
@@ -19,9 +35,43 @@ const requestJson = async (url, token) => {
   return response.json();
 };
 
-const lookupIp = async (ip, token) => {
+const isPinterestCrawlerDomain = (hostname) => {
+  const normalized = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  return ['pinterest.com', 'pinterestcrawler.com'].some((domain) => (
+    normalized === domain || normalized.endsWith(`.${domain}`)
+  ));
+};
+
+const withDnsTimeout = (promise) => new Promise((resolve) => {
+  const timeout = setTimeout(() => resolve(null), 2_000);
+  Promise.resolve(promise).then((value) => {
+    clearTimeout(timeout);
+    resolve(value);
+  }, () => {
+    clearTimeout(timeout);
+    resolve(null);
+  });
+});
+
+const verifyPinterestCrawlerIp = async (ip) => {
   try {
-    const data = await requestJson(`https://api.ipinfo.io/lookup/${encodeURIComponent(ip)}`, token);
+    const reverseNames = await withDnsTimeout(dns.reverse(ip));
+    for (const hostname of Array.isArray(reverseNames) ? reverseNames : []) {
+      if (!isPinterestCrawlerDomain(hostname)) continue;
+      const forwardRecords = await withDnsTimeout(dns.lookup(hostname, { all: true, verbatim: true }));
+      if (Array.isArray(forwardRecords) && forwardRecords.some((record) => (
+        String(record?.address || '').toLowerCase() === String(ip).toLowerCase()
+      ))) return hostname;
+    }
+  } catch {
+    // DNS can be unavailable or slow. Missing verification remains a review case.
+  }
+  return null;
+};
+
+const lookupIp = async (ip, token, referer) => {
+  try {
+    const data = await requestJson(`https://api.ipinfo.io/lookup/${encodeURIComponent(ip)}`, token, referer);
     const as = data?.as && typeof data.as === 'object' ? data.as : {};
     const privacy = data?.privacy && typeof data.privacy === 'object' ? data.privacy : {};
     return {
@@ -41,26 +91,36 @@ const lookupIp = async (ip, token) => {
     // Lite can still provide ASN owner/domain on tokens that do not include
     // Core hosting and privacy flags. The dashboard keeps unknowns in review.
     if (![401, 403].includes(Number(coreError?.status))) throw coreError;
-    const data = await requestJson(`https://api.ipinfo.io/lite/${encodeURIComponent(ip)}`, token);
+    const data = await requestJson(`https://api.ipinfo.io/lite/${encodeURIComponent(ip)}`, token, referer);
+    const asn = data?.asn || null;
+    const name = data?.as_name || data?.name || null;
+    const domain = data?.as_domain || data?.domain || null;
+    const type = data?.as_type || data?.type || null;
     return {
-      asn: data?.asn || null,
-      asn_org: data?.name || null,
-      asn_domain: data?.domain || null,
-      asn_type: data?.type || null,
-      as: data?.asn ? { asn: data.asn, name: data.name || null, domain: data.domain || null, type: data.type || null } : null,
-      is_hosting: false,
-      is_anonymous: false,
-      is_proxy: false,
-      is_vpn: false,
-      is_tor: false,
-      is_relay: false
+      asn,
+      asn_org: name,
+      asn_domain: domain,
+      asn_type: type,
+      as: asn ? { asn, name, domain, ...(type ? { type } : {}) } : null,
+      // Lite has no hosting or privacy flags. Keep them unknown so the client
+      // does not mistake missing fields for a verified clean network.
+      is_hosting: null,
+      is_anonymous: null,
+      is_proxy: null,
+      is_vpn: null,
+      is_tor: null,
+      is_relay: null
     };
   }
 };
 
-export async function lookupTrafficNetworkIntel(input, userAgent) {
+export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
   const token = getToken();
   if (!token) return { configured: false, results: {} };
+  const referer = normalizeReferer(origin)
+    || normalizeReferer(process.env.IPINFO_REFERER)
+    || normalizeReferer(process.env.PUBLIC_APP_URL)
+    || 'https://my-journal-admin.vercel.app/';
 
   const submittedIps = [...new Set((Array.isArray(input) ? input : [])
     .filter((value) => typeof value === 'string')
@@ -70,6 +130,7 @@ export async function lookupTrafficNetworkIntel(input, userAgent) {
   const invalidIps = submittedIps.filter((value) => isIP(value) === 0);
   const results = Object.fromEntries(invalidIps.map((ip) => [ip, null]));
   let failedCount = invalidIps.length;
+  const failureStatuses = new Map();
   let nextIndex = 0;
 
   const worker = async () => {
@@ -77,29 +138,50 @@ export async function lookupTrafficNetworkIntel(input, userAgent) {
       const index = nextIndex;
       nextIndex += 1;
       const ip = ips[index];
+      let ipResult = null;
       try {
-        results[ip] = await lookupIp(ip, token);
-      } catch {
+        ipResult = await lookupIp(ip, token, referer);
+      } catch (error) {
         failedCount += 1;
-        results[ip] = null;
+        const status = Number.isInteger(error?.status) ? String(error.status) : 'network';
+        failureStatuses.set(status, (failureStatuses.get(status) || 0) + 1);
+      }
+      const verifiedPinterestHostname = await verifyPinterestCrawlerIp(ip);
+      results[ip] = ipResult || (verifiedPinterestHostname ? {} : null);
+      if (results[ip] && verifiedPinterestHostname) {
+        results[ip] = {
+          ...results[ip],
+          verified_pinterest_crawler: true,
+          verified_crawler_hostname: verifiedPinterestHostname
+        };
       }
     }
   };
 
   await Promise.all(Array.from({ length: Math.min(LOOKUP_CONCURRENCY, ips.length) }, worker));
   if (failedCount > 0) {
-    await writeAdminErrorLog(new Error(`IP network lookup failed for ${failedCount} of ${submittedIps.length} dashboard addresses.`), {
+    const statusSummary = [...failureStatuses.entries()]
+      .map(([status, count]) => `${status}:${count}`)
+      .join(', ');
+    await writeAdminErrorLog(new Error(`IPinfo network lookup failed for ${failedCount} of ${submittedIps.length} dashboard addresses.${statusSummary ? ` Provider statuses: ${statusSummary}.` : ''}`), {
       errorType: 'Traffic ASN lookup',
-      source: '/api/gemini-batch',
+      source: '/api/gemini-batch?task=network-intel',
       userAgent,
       context: {
         task: 'dashboard-traffic',
         action: 'asn-lookup',
         failed_count: failedCount,
-        requested_count: submittedIps.length
+        requested_count: submittedIps.length,
+        provider_statuses: statusSummary || 'invalid IP address'
       }
     });
   }
 
-  return { configured: true, results, failed_count: failedCount };
+  return {
+    configured: true,
+    results,
+    failed_count: failedCount,
+    failure_statuses: Object.fromEntries(failureStatuses),
+    provider_blocked: failureStatuses.has('401') || failureStatuses.has('403') || failureStatuses.has('429')
+  };
 }

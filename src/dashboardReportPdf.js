@@ -683,7 +683,7 @@ export const createDashboardReportPdf = ({
   y += 55;
   rect(MARGIN, y, CONTENT_WIDTH, 73, '#f7f9fc');
   text(MARGIN + 12, y + 10, 'How to read this report', 8, COLORS.navy, 'F2');
-  drawWrapped('Human-classified visits require a recognized browser and no automation, hosting, anonymity, or infrastructure-city review signal. Recognized crawler signatures, stored automation flags, webdriver flags, and high-rate sessions count as automated. Hosting ASN signals or infrastructure-associated cities go to review, not Human; a city alone does not prove a bot. Visits are page openings, not unique people. Geography includes human-classified visits only.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
+  drawWrapped('Human-classified visits require a recognized browser and no automation, hosting, anonymity, or infrastructure-city review signal. Strong crawler signatures, stored automation flags, webdriver flags, and high-rate sessions count as automated; Pinterestbot requires reverse and forward DNS verification. Hosting ASN signals or infrastructure-associated cities go to Network Review, not Human; city or ASN alone does not prove a bot or attribute a visit to a social platform. Visits are page openings, not unique people. Geography includes human-classified visits only.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
 
   // Page 2: classification trend chart plus a compact, machine-readable exact-count table.
   y = beginPage('Website traffic over time', 'Distinct colors identify human-classified, automated, and review/unclassified visits');
@@ -704,10 +704,10 @@ export const createDashboardReportPdf = ({
     .map((entry) => entry.label + ' (' + number(entry.count) + ')')
     .join('; ');
   const reviewNote = [
-    'Automated includes recognized crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions.',
-    'Unclassified/review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending ASN confirmation.',
-    'Network-review visits: ' + number(networkReviewVisits) + '. Unresolved infrastructure city hints: ' + (reviewCitySummary || 'none') + '.',
-    'City alone is not proof of automation; these visits are excluded from Human until available network evidence clears the location hint.'
+    'Automated includes strong crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions. Pinterestbot is automated only after reverse and forward DNS verification.',
+    'Network Review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending network verification.',
+    'Network-review visits: ' + number(networkReviewVisits) + '. Possible infrastructure city hints: ' + (reviewCitySummary || 'none') + '.',
+    'City or ASN alone does not prove automation or identify a social platform; these visits remain outside Human until stronger evidence clears the review signal.'
   ].join(' ');
   drawWrapped(reviewNote, MARGIN, Math.min(y + 5, PAGE_HEIGHT - 58), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 4);
 

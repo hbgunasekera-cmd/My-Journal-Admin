@@ -417,11 +417,14 @@ const TRAFFIC_BOT_RULES = [
   { source: 'AI Crawler', patterns: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'claudebot', 'claude-user', 'anthropic-ai', 'perplexitybot', 'perplexity-user', 'bytespider', 'cohere-ai', 'ccbot', 'amazonbot', 'diffbot', 'petalbot', 'youbot', 'google-notebooklm'] },
   { source: 'SEO & Audit Tool', patterns: ['ahrefsbot', 'semrushbot', 'screaming frog', 'gtmetrix', 'lighthouse', 'pagespeed', 'siteaudit', 'sitechecker', 'dataforseobot', 'dotbot', 'majestic', 'rogerbot', 'sistrix'] },
   { source: 'Monitoring Service', patterns: ['uptimerobot', 'pingdom', 'statuscake', 'better uptime', 'betteruptime', 'datadog', 'newrelicpinger', 'site24x7', 'checkly', 'healthchecks', 'elb-healthchecker', 'kube-probe'] },
-  { source: 'Link Preview Bot', patterns: ['whatsapp', 'telegrambot', 'slackbot', 'discordbot', 'linkedinbot'] },
+  { source: 'Link Preview Bot', patterns: ['telegrambot', 'slackbot', 'discordbot', 'linkedinbot'] },
   { source: 'Security Scanner', patterns: ['zgrab', 'masscan', 'nikto', 'nmap', 'sqlmap', 'wpscan', 'nuclei', 'acunetix', 'nessus', 'openvas', 'qualys', 'burpsuite', 'gobuster', 'feroxbuster'] },
   { source: 'Automated Browser', patterns: ['headlesschrome', 'headlessfirefox', 'phantomjs', 'selenium', 'webdriver', 'puppeteer', 'playwright', 'nightmare'] },
   { source: 'Automated Client', patterns: ['python-requests', 'python-urllib', 'go-http-client', 'scrapy', 'curl/', 'wget/', 'node-fetch', 'axios/', 'undici', 'httpx/', 'aiohttp', 'okhttp', 'apache-httpclient', 'libwww-perl', 'mechanize', 'java/'] },
-  { source: 'Pinterest Bot', patterns: ['pinterestbot'] },
+  { source: 'Bluesky Link Preview', patterns: ['blueskybot', 'bskybot', 'atproto-preview'] },
+  { source: 'Mastodon Link Preview', patterns: ['mastodonbot', 'mastodon-preview'] },
+  { source: 'Flipboard Link Preview', patterns: ['flipboardproxy', 'flipboardrss'] },
+  { source: 'TikTok Crawler', patterns: ['tiktokspider'] },
   { source: 'Other Search Engine', patterns: ['baiduspider', 'yandexbot', 'duckduckbot', 'slurp', 'sogou', 'seznambot', 'naverbot', 'daumoa'] },
   // Keep the crawler rules aligned with the client visit logger, which omits
   // search and link-preview fetches before writing page_visits.
@@ -431,12 +434,27 @@ const TRAFFIC_BOT_RULES = [
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
 const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
 const TRAFFIC_HOSTING_ORG_PATTERN = /\b(amazon web services|amazon data services|aws|microsoft azure|google cloud|digitalocean|hetzner|ovh(?:cloud)?|vultr|linode|oracle cloud|alibaba cloud|tencent cloud|leaseweb|contabo|scaleway|m247|choopa|equinix metal|ibm cloud)\b/i;
+const TRAFFIC_SOCIAL_PLATFORM_ORG_PATTERN = /\b(meta platforms?|facebook|pinterest|x corp(?:oration)?|twitter|bytedance|tiktok|flipboard|bluesky|mastodon)\b/i;
 const TRAFFIC_INFRASTRUCTURE_CITY_HINTS = new Set([
   'prineville|united states',
   'boardman|united states',
   'forest city|united states',
   'lulea|sweden'
 ]);
+const TRAFFIC_NETWORK_ERROR_LOG_KEY = 'my-journal-traffic-network-error-reported-at';
+const TRAFFIC_NETWORK_ERROR_LOG_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+const shouldLogTrafficNetworkError = () => {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return true;
+    const lastReportedAt = Number(window.sessionStorage.getItem(TRAFFIC_NETWORK_ERROR_LOG_KEY) || 0);
+    if (lastReportedAt && Date.now() - lastReportedAt < TRAFFIC_NETWORK_ERROR_LOG_COOLDOWN_MS) return false;
+    window.sessionStorage.setItem(TRAFFIC_NETWORK_ERROR_LOG_KEY, String(Date.now()));
+  } catch {
+    // A blocked browser store should not suppress error reporting.
+  }
+  return true;
+};
 
 const normalizeTrafficCityName = (city) => String(city || '')
   .trim()
@@ -579,8 +597,10 @@ const getTrafficNetworkSignals = (visit = {}) => {
   // Geo labels such as city/country are deliberately not network evidence:
   // these four locations are a cautious review hint only. They do not prove
   // automation; without matching ASN evidence, keep those visits out of Human.
+  const isSocialPlatformNetwork = TRAFFIC_SOCIAL_PLATFORM_ORG_PATTERN.test(organization);
   return {
     isHostingNetwork: explicitHostingFlag || hostingType || TRAFFIC_HOSTING_ORG_PATTERN.test(organization),
+    isSocialPlatformNetwork,
     isAnonymousNetwork,
     isInfrastructureAssociatedLocation
   };
@@ -645,9 +665,18 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const normalizedUtmSource = utmSource.replace(/[\s-]+/g, '_');
   const utmMedium = String(v.utm_medium || v.medium || '').toLowerCase();
   const subscriberToken = v.subscriber_email || v.sub_id || '';
+  const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
+  const pinterestBotSignature = lowerUA.includes('pinterestbot');
+  const verifiedPinterestCrawler = pinterestBotSignature
+    && behaviorSignals.networkIntel?.verified_pinterest_crawler === true;
+  // WhatsApp link previews use a non-browser agent. A real click inside
+  // WhatsApp keeps a normal embedded Chrome/Safari browser token and remains
+  // eligible for Human when the other visit signals agree.
+  const isWhatsAppLinkPreview = lowerUA.includes('whatsapp') && !recognizedBrowser;
   const detectedBotSource = TRAFFIC_BOT_RULES.find((rule) =>
-    rule.patterns.some((pattern) => lowerUA.includes(pattern))
-  )?.source || null;
+    (rule.source !== 'Generic Bot' || !pinterestBotSignature)
+      && rule.patterns.some((pattern) => lowerUA.includes(pattern))
+  )?.source || (isWhatsAppLinkPreview ? 'WhatsApp Link Preview' : null);
   const webdriverFlag = readTrafficFlag(v.is_webdriver);
   const webdriverSignal = webdriverFlag === true;
   const verifiedAutomationFlag = [
@@ -666,13 +695,14 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const networkRecord = behaviorSignals.networkIntel && typeof behaviorSignals.networkIntel === 'object'
     ? { ...v, ...behaviorSignals.networkIntel }
     : v;
-  const { isHostingNetwork, isAnonymousNetwork, isInfrastructureAssociatedLocation } = getTrafficNetworkSignals(networkRecord);
-  const needsNetworkReview = isHostingNetwork || isAnonymousNetwork || isInfrastructureAssociatedLocation;
+  const { isHostingNetwork, isSocialPlatformNetwork, isAnonymousNetwork, isInfrastructureAssociatedLocation } = getTrafficNetworkSignals(networkRecord);
+  const needsNetworkReview = isHostingNetwork || isSocialPlatformNetwork || isAnonymousNetwork
+    || isInfrastructureAssociatedLocation || (pinterestBotSignature && !verifiedPinterestCrawler);
   const isBot = Boolean(detectedBotSource)
+    || verifiedPinterestCrawler
     || webdriverSignal
     || declaredAutomation
     || highRequestRate;
-  const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   // The client logger writes this boolean for every page visit. A missing
   // value is not proof of a human visit, so leave legacy/incomplete rows
   // unclassified unless the stored signal explicitly says false. Hosting and
@@ -680,8 +710,10 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   // watchlist below creates a review flag, never an automatic bot verdict.
   const isHuman = !isBot
     && !isHostingNetwork
+    && !isSocialPlatformNetwork
     && !isAnonymousNetwork
     && !isInfrastructureAssociatedLocation
+    && !pinterestBotSignature
     && webdriverFlag === false
     && recognizedBrowser;
 
@@ -689,7 +721,7 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   if (normalizedUtmSource === 'scan_qr_random') {
     source = 'QR Scan - Random';
   } else if (isBot) {
-    source = detectedBotSource || (webdriverSignal ? 'Automated Browser' : highRequestRate ? 'High-Rate Session' : 'Automated Traffic');
+    source = detectedBotSource || (verifiedPinterestCrawler ? 'Pinterest Bot' : webdriverSignal ? 'Automated Browser' : highRequestRate ? 'High-Rate Session' : 'Automated Traffic');
   } else if (
     utmSource.includes('newsletter') ||
     utmSource.includes('email') ||
@@ -722,6 +754,18 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
     source = 'Instagram';
   } else if (lowerUA.includes('fban') || lowerUA.includes('fbav') || referrer.includes('facebook.com')) {
     source = 'Facebook';
+  } else if (pinterestBotSignature || referrer.includes('pinterest.')) {
+    source = 'Pinterest';
+  } else if (lowerUA.includes('whatsapp') || referrer.includes('whatsapp.com')) {
+    source = 'WhatsApp';
+  } else if (lowerUA.includes('threads') || referrer.includes('threads.net')) {
+    source = 'Threads';
+  } else if (lowerUA.includes('bluesky') || lowerUA.includes('bsky') || referrer.includes('bsky.app')) {
+    source = 'Bluesky';
+  } else if (lowerUA.includes('mastodon') || referrer.includes('mastodon')) {
+    source = 'Mastodon';
+  } else if (lowerUA.includes('tiktok') || referrer.includes('tiktok.com')) {
+    source = 'TikTok';
   } else {
     source = 'Direct';
   }
@@ -731,13 +775,15 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
     : isHuman
       ? 'Human'
     : needsNetworkReview
-      ? 'Needs review'
+      ? 'Network Review'
       : 'Unclassified';
   const classificationEvidence = isBot
     ? verifiedAutomationFlag
       ? 'The visit carries an explicit verified bot/crawler flag.'
       : detectedBotSource
       ? `Recognized crawler or automation user-agent signature: ${detectedBotSource}. This is a signature match, not independent IP verification.`
+      : verifiedPinterestCrawler
+        ? `Pinterest crawler user-agent verified by reverse and forward DNS (${behaviorSignals.networkIntel?.verified_crawler_hostname || 'Pinterest domain'}).`
       : webdriverSignal
         ? 'The browser reported webdriver automation.'
         : highRequestRate
@@ -745,10 +791,14 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
           : 'A stored automation flag identified this visit as automated.'
     : isHostingNetwork
       ? 'ASN or network metadata identifies hosting/cloud infrastructure. This alone does not prove a bot, so the visit is kept out of Human.'
-      : isAnonymousNetwork
+    : isAnonymousNetwork
         ? 'Network metadata identifies a VPN, proxy, relay, or anonymous network. This does not prove automation, so the visit needs review.'
+      : isSocialPlatformNetwork
+          ? 'ASN ownership is associated with a social platform. This is a review clue, not proof that the visit was a crawler or link preview.'
+        : pinterestBotSignature && !verifiedPinterestCrawler
+          ? 'Pinterestbot user-agent matched, but reverse and forward DNS did not verify Pinterest ownership. Kept in Network Review instead of calling it automated.'
         : isInfrastructureAssociatedLocation
-          ? 'This geolocation is associated with data-center infrastructure. City alone is not proof of a bot; ASN and network-owner verification are still needed.'
+          ? 'This location can be associated with data-center infrastructure. City alone does not identify a crawler or social platform; ASN and request evidence are still needed.'
           : isHuman
             ? 'Recognized browser, webdriver=false, and no recorded hosting or high-rate signal.'
             : 'There is not enough browser or automation metadata to confidently classify this visit.';
@@ -2157,6 +2207,12 @@ function App() {
   const [dashboardTrafficFetchError, setDashboardTrafficFetchError] = useState('');
   const [trafficNetworkIntel, setTrafficNetworkIntel] = useState({});
   const [trafficNetworkIntelStatus, setTrafficNetworkIntelStatus] = useState('idle');
+  const trafficNetworkIntelStatusRef = useRef('idle');
+  const [trafficNetworkIntelRetryVersion, setTrafficNetworkIntelRetryVersion] = useState(0);
+  const updateTrafficNetworkIntelStatus = (status) => {
+    trafficNetworkIntelStatusRef.current = status;
+    setTrafficNetworkIntelStatus(status);
+  };
   const [allComments, setAllComments] = useState([]);
   const [likesData, setLikesData] = useState([]);
   const [sharesData, setSharesData] = useState([]);
@@ -2177,30 +2233,35 @@ function App() {
 
   useEffect(() => {
     if (!Array.isArray(analyticsData) || analyticsData.length === 0) {
-      setTrafficNetworkIntelStatus('not-needed');
+      updateTrafficNetworkIntelStatus('not-needed');
       return undefined;
     }
+    // A denied endpoint is not retried on every analytics refresh. Keep the
+    // city-based visits in Network Review; an app reload or explicit future
+    // retry can make one fresh attempt.
+    if (['error', 'not-configured'].includes(trafficNetworkIntelStatusRef.current)) return undefined;
 
     const candidateVisits = [...analyticsData]
-      .filter((visit) => getTrafficNetworkSignals(visit).isInfrastructureAssociatedLocation)
+      .filter((visit) => getTrafficNetworkSignals(visit).isInfrastructureAssociatedLocation
+        || /pinterestbot/i.test(String(visit?.user_agent || '')))
       .sort((left, right) => Date.parse(right?.created_at || '') - Date.parse(left?.created_at || ''));
     const uniqueIps = [...new Set(candidateVisits
       .map((visit) => String(visit.ip_address || visit.client_ip || visit.ip || '').trim())
       .filter(Boolean))];
     if (uniqueIps.length === 0) {
-      setTrafficNetworkIntelStatus(candidateVisits.length > 0 ? 'no-addresses' : 'not-needed');
+      updateTrafficNetworkIntelStatus(candidateVisits.length > 0 ? 'no-addresses' : 'not-needed');
       return undefined;
     }
 
     const pendingIps = uniqueIps.filter((ip) => !Object.hasOwn(trafficNetworkIntel, ip));
     if (pendingIps.length === 0) {
-      setTrafficNetworkIntelStatus('ready');
+      updateTrafficNetworkIntelStatus('ready');
       return undefined;
     }
 
     const controller = new AbortController();
     let cancelled = false;
-    setTrafficNetworkIntelStatus('checking');
+    updateTrafficNetworkIntelStatus('checking');
     const selectedIps = pendingIps.slice(0, 16);
     const wasCapped = pendingIps.length > selectedIps.length;
 
@@ -2210,31 +2271,64 @@ function App() {
       body: JSON.stringify({ action: 'network-intel', ips: selectedIps }),
       signal: controller.signal
     }).then(async (response) => {
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `ASN lookup failed with HTTP ${response.status}.`);
+      const responseContentType = response.headers.get('content-type') || '';
+      const responseText = await response.text().catch(() => '');
+      let payload = {};
+      try {
+        payload = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        // Keep endpoint status and content type for useful error-log context.
+      }
+      if (!response.ok) {
+        const endpointError = payload.error;
+        const message = typeof endpointError === 'string'
+          ? endpointError
+          : endpointError?.message || `ASN lookup endpoint returned HTTP ${response.status}.`;
+        const error = new Error(message);
+        error.status = response.status;
+        error.responseUrl = response.url;
+        error.responseContentType = responseContentType;
+        throw error;
+      }
       if (cancelled) return;
       if (payload.configured !== true) {
-        setTrafficNetworkIntelStatus('not-configured');
+        updateTrafficNetworkIntelStatus('not-configured');
         return;
       }
       const results = payload.results && typeof payload.results === 'object' ? payload.results : {};
       setTrafficNetworkIntel((current) => ({ ...current, ...results }));
-      setTrafficNetworkIntelStatus(payload.failed_count > 0 || wasCapped ? 'partial' : 'ready');
+      updateTrafficNetworkIntelStatus(payload.provider_blocked
+        ? 'error'
+        : payload.failed_count > 0 || wasCapped ? 'partial' : 'ready');
+      try {
+        window.sessionStorage.removeItem(TRAFFIC_NETWORK_ERROR_LOG_KEY);
+      } catch {
+        // Session storage may be disabled; lookup results still update normally.
+      }
     }).catch((error) => {
       if (cancelled || error?.name === 'AbortError') return;
-      setTrafficNetworkIntelStatus('error');
-      logClientError(error, {
-        errorType: 'Traffic ASN lookup',
-        source: '/api/gemini-batch',
-        context: { task: 'dashboard-traffic', action: 'asn-lookup', requested_count: selectedIps.length }
-      });
+      updateTrafficNetworkIntelStatus('error');
+      if (shouldLogTrafficNetworkError()) {
+        logClientError(error, {
+          errorType: 'Traffic ASN lookup',
+          source: '/api/gemini-batch?task=network-intel',
+          context: {
+            task: 'dashboard-traffic',
+            action: 'asn-lookup',
+            requested_count: selectedIps.length,
+            http_status: Number(error?.status) || null,
+            response_url: error?.responseUrl || '/api/gemini-batch',
+            response_content_type: error?.responseContentType || 'unknown'
+          }
+        });
+      }
     });
 
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [analyticsData, trafficNetworkIntel]);
+  }, [analyticsData, trafficNetworkIntel, trafficNetworkIntelRetryVersion]);
 
   // --- UI, Search & Filter States ---
   const [activeTab, setActiveTab] = useState('places');
@@ -8641,6 +8735,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       const ip = v.ip_address || "";
       const city = v.city || "";
       const country = v.country === "The Netherlands" ? "Netherlands" : (v.country || "Unknown");
+      const networkIntel = trafficNetworkIntel[String(v.ip_address || v.client_ip || v.ip || '').trim()] || null;
 
       // Only infer loyalty when both fields from the visitor metadata request
       // are present. A missing IP must not merge unrelated visitors together.
@@ -8657,10 +8752,12 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         source: finalSource,
         isBot,
         isHuman,
-        classification
+        classification,
+        needsNetworkReview,
+        classificationEvidence
       } = parseUATrafficSource(v, {
         highRequestRate: trafficSessionAutomationSignals.has(v),
-        networkIntel: trafficNetworkIntel[String(v.ip_address || v.client_ip || v.ip || '').trim()]
+        networkIntel
       });
 
       // 5. Device and OS Resolution
@@ -8690,6 +8787,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification,
+        needsNetworkReview,
+        classificationEvidence,
+        networkIntel,
         loyaltyStatus,
         country,
         region: v.region || "",
@@ -8787,6 +8887,27 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       infrastructureReviewVisits,
       (visit) => `${String(visit.city || 'Unknown').trim() || 'Unknown'}, ${String(visit.country || 'Unknown').trim() || 'Unknown'}`
     );
+    const reviewedIps = new Set();
+    const networkReviewSamples = [...parsedData].reverse()
+      .filter((visit) => visit.needsNetworkReview)
+      .map((visit) => {
+        const ip = String(visit.ip_address || visit.client_ip || visit.ip || '').trim();
+        if (!ip || reviewedIps.has(ip)) return null;
+        reviewedIps.add(ip);
+        const intel = visit.networkIntel && typeof visit.networkIntel === 'object' ? visit.networkIntel : {};
+        const asnDetails = intel.as && typeof intel.as === 'object' ? intel.as : {};
+        return {
+          ip,
+          city: String(visit.city || 'Unknown').trim() || 'Unknown',
+          country: String(visit.country || 'Unknown').trim() || 'Unknown',
+          asn: typeof intel.asn === 'string' ? intel.asn : asnDetails.asn || '',
+          owner: intel.asn_org || asnDetails.name || '',
+          domain: intel.asn_domain || asnDetails.domain || '',
+          networkType: intel.asn_type || asnDetails.type || ''
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 5);
     const firstVisitAt = safeAnalytics.reduce((earliest, visit) => {
       const timestamp = Date.parse(visit?.created_at || '');
       return Number.isFinite(timestamp) && (earliest === null || timestamp < earliest) ? timestamp : earliest;
@@ -8878,6 +8999,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       anonymousNetworkVisitCount: parsedData.filter((visit) => visit.isAnonymousNetwork).length,
       infrastructureReviewCount: infrastructureReviewVisits.length,
       infrastructureReviewLocations,
+      networkReviewSamples,
       trafficYearOptions: [...trafficYears].sort((a, b) => b - a),
       defaultTrafficYear: defaultTrafficDate.getFullYear(),
       defaultTrafficMonth: defaultTrafficDate.getMonth() + 1,
@@ -11784,13 +11906,13 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                                   ? 'Recognized browser, webdriver=false, and no recorded automation, hosting, anonymity, or infrastructure-location review signal.'
                                   : type === 'Automated'
                                     ? 'Crawler or automation signature, webdriver flag, declared automation signal, or at least 24 visits in one minute.'
-                                    : type === 'Needs review'
+                                    : type === 'Network Review'
                                       ? 'Hosting/anonymous ASN metadata or a visit from a known infrastructure-associated city. These visits are not called bots without stronger evidence.'
                                       : 'Incomplete browser or network evidence; not enough information to confidently call the visit Human or Automated.'}
                                 className={
                                   type === 'Human'
                                     ? 'text-emerald-400'
-                                    : type === 'Needs review'
+                                    : type === 'Network Review'
                                       ? 'text-amber-300'
                                       : type === 'Unclassified'
                                         ? 'text-slate-300'
@@ -11812,23 +11934,51 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           );
                         })}
                       </div>
-                      {dashboardStats.infrastructureReviewCount > 0 && (
+                      {dashboardStats.networkReviewCount > 0 && (
                         <div className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/10 px-2.5 py-2 text-[9px] leading-relaxed text-amber-100">
-                          <p className="font-black uppercase tracking-wide">Infrastructure city review · {dashboardStats.infrastructureReviewCount.toLocaleString()} visits</p>
+                          <p className="font-black uppercase tracking-wide">Network Review · Possible Social Platform or Infrastructure Signals · {dashboardStats.networkReviewCount.toLocaleString()} visits</p>
                           <p className="mt-0.5 text-amber-100/80">
                             {dashboardStats.infrastructureReviewLocations.slice(0, 4).map(([location, count]) => `${location} (${count.toLocaleString()})`).join(' · ')}
                           </p>
-                          <p className="mt-1 text-amber-100/70">City is only a risk hint, not bot proof. {trafficNetworkIntelStatus === 'checking'
-                            ? 'Checking the associated IPs against ASN data…'
+                          <p className="mt-1 text-amber-100/70">City and network labels are review hints, not bot proof or platform attribution. ASN ownership and request behavior are still needed. Pinterestbot matches remain here unless DNS verifies Pinterest ownership. {trafficNetworkIntelStatus === 'checking'
+                            ? 'Checking associated IPs against ASN data and Pinterest crawler DNS…'
                             : trafficNetworkIntelStatus === 'no-addresses'
                               ? 'No source IP was logged for these visits, so ASN lookup cannot run; they remain in review.'
                             : trafficNetworkIntelStatus === 'not-configured'
                               ? 'ASN lookup is not configured; these visits remain in review.'
                               : trafficNetworkIntelStatus === 'error'
                                 ? 'ASN lookup failed; these visits remain in review.'
-                                : trafficNetworkIntelStatus === 'partial'
+                            : trafficNetworkIntelStatus === 'partial'
                                   ? 'Some ASN lookups were unavailable; unresolved visits remain in review.'
-                                  : 'Hosting or anonymous ASN results remain in review; an ISP ASN can clear the city-only hint.'}</p>
+                                  : 'Network ownership adds context but does not attribute a platform. City hints clear only with end-user network evidence; Pinterest crawler labels require reverse and forward DNS verification.'}</p>
+                          {trafficNetworkIntelStatus === 'error' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTrafficNetworkIntel({});
+                                updateTrafficNetworkIntelStatus('idle');
+                                setTrafficNetworkIntelRetryVersion((version) => version + 1);
+                              }}
+                              className="mt-2 rounded-md border border-amber-200/30 px-2 py-1 text-[8px] font-black uppercase tracking-wide text-amber-50 transition hover:bg-amber-50/10"
+                            >
+                              Retry ASN lookup
+                            </button>
+                          )}
+                          {dashboardStats.networkReviewSamples.length > 0 && (
+                            <div className="mt-2 space-y-1 border-t border-amber-200/15 pt-2 text-[8px] leading-relaxed text-amber-50/80">
+                              <p className="font-black uppercase tracking-wide text-amber-100">Recent network samples · IP and ASN owner</p>
+                              {dashboardStats.networkReviewSamples.map((sample) => (
+                                <p key={sample.ip} className="break-words">
+                                  <span className="font-bold">{sample.city}, {sample.country}</span>
+                                  {' · '}{sample.ip}{' · '}
+                                  {sample.owner || sample.asn || 'ASN details unavailable'}
+                                  {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
+                                  {sample.domain ? ` · ${sample.domain}` : ''}
+                                  {sample.networkType ? ` · ${sample.networkType}` : ''}
+                                </p>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

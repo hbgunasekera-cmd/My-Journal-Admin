@@ -478,7 +478,11 @@ async function handler(req, res) {
   const action = req.body?.action;
   try {
     if (action === 'network-intel') {
-      const result = await lookupTrafficNetworkIntel(req.body?.ips, req.headers['user-agent']);
+      const result = await lookupTrafficNetworkIntel(
+        req.body?.ips,
+        req.headers['user-agent'],
+        req.headers.origin
+      );
       return res.status(200).json(result);
     }
 
