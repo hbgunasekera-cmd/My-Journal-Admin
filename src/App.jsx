@@ -8882,14 +8882,16 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     };
 
     const latestMetrics = parsedData.length > 0 ? parsedData[parsedData.length - 1] : null;
-    const infrastructureReviewVisits = parsedData.filter((visit) => visit.isInfrastructureAssociatedLocation);
+    const infrastructureReviewVisits = parsedData.filter((visit) => (
+      visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation
+    ));
     const infrastructureReviewLocations = getSortedMetrics(
       infrastructureReviewVisits,
       (visit) => `${String(visit.city || 'Unknown').trim() || 'Unknown'}, ${String(visit.country || 'Unknown').trim() || 'Unknown'}`
     );
     const reviewedIps = new Set();
     const networkReviewSamples = [...parsedData].reverse()
-      .filter((visit) => visit.needsNetworkReview)
+      .filter((visit) => visit.classification === 'Network Review')
       .map((visit) => {
         const ip = String(visit.ip_address || visit.client_ip || visit.ip || '').trim();
         if (!ip || reviewedIps.has(ip)) return null;
@@ -8994,7 +8996,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       firstVisitAt,
       totalVisits: parsedData.length,
       humanVisitCount: humanVisits.length,
-      networkReviewCount: parsedData.filter((visit) => visit.needsNetworkReview).length,
+      networkReviewCount: parsedData.filter((visit) => visit.classification === 'Network Review').length,
       hostingNetworkVisitCount: parsedData.filter((visit) => visit.isHostingNetwork).length,
       anonymousNetworkVisitCount: parsedData.filter((visit) => visit.isAnonymousNetwork).length,
       infrastructureReviewCount: infrastructureReviewVisits.length,
@@ -11935,9 +11937,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         })}
                       </div>
                       {dashboardStats.networkReviewCount > 0 && (
-                        <div className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/10 px-2.5 py-2 text-[9px] leading-relaxed text-amber-100">
-                          <p className="font-black uppercase tracking-wide">Network Review · Possible Social Platform or Infrastructure Signals · {dashboardStats.networkReviewCount.toLocaleString()} visits</p>
-                          <p className="mt-0.5 text-amber-100/80">
+                        <div className="mt-3 border-t border-slate-700 pt-3 text-[9px] leading-relaxed text-amber-100">
+                          <p className="font-black uppercase tracking-wide">Network Review details · Possible social platform or infrastructure signals</p>
+                          <p className="mt-1 text-amber-100/80">
                             {dashboardStats.infrastructureReviewLocations.slice(0, 4).map(([location, count]) => `${location} (${count.toLocaleString()})`).join(' · ')}
                           </p>
                           <p className="mt-1 text-amber-100/70">City and network labels are review hints, not bot proof or platform attribution. ASN ownership and request behavior are still needed. Pinterestbot matches remain here unless DNS verifies Pinterest ownership. {trafficNetworkIntelStatus === 'checking'

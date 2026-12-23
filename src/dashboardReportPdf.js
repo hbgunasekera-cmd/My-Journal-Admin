@@ -570,10 +570,12 @@ export const createDashboardReportPdf = ({
   const humanVisits = visits.filter((visit) => visit.isHuman);
   const automatedVisits = visits.filter((visit) => visit.isBot);
   const unclassifiedVisits = Math.max(0, totalVisits - humanVisits.length - automatedVisits.length);
-  const networkReviewVisits = visits.filter((visit) => visit.needsNetworkReview).length;
-  const infrastructureCityReviewVisits = visits.filter((visit) => visit.isInfrastructureAssociatedLocation).length;
+  const networkReviewVisits = visits.filter((visit) => visit.classification === 'Network Review').length;
+  const infrastructureCityReviewVisits = visits.filter((visit) => (
+    visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation
+  )).length;
   const infrastructureCityCounts = makeCounts(
-    visits.filter((visit) => visit.isInfrastructureAssociatedLocation),
+    visits.filter((visit) => visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation),
     (visit) => String(visit.city || 'Unknown') + ', ' + String(visit.country || 'Unknown')
   );
   const trend = buildTrend(visits, periodType, rangeStart);
