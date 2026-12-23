@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import dns from 'node:dns/promises';
 import { writeAdminErrorLog } from './error-logger.js';
+import { isPublicIp } from './ip-address.js';
 
 const MAX_LOOKUPS_PER_REQUEST = 16;
 const LOOKUP_CONCURRENCY = 4;
@@ -110,11 +111,15 @@ const lookupIp = async (ip, token, referer) => {
       asn_type: as.type || data?.type || null,
       as,
       is_hosting: data?.is_hosting === true,
-      is_anonymous: data?.is_anonymous === true,
       is_proxy: data?.is_proxy === true || privacy.is_proxy === true,
       is_vpn: data?.is_vpn === true || privacy.is_vpn === true,
       is_tor: data?.is_tor === true || privacy.is_tor === true,
       is_relay: data?.is_relay === true || privacy.is_relay === true,
+      is_anonymous: data?.is_anonymous === true
+        || data?.is_proxy === true || privacy.is_proxy === true
+        || data?.is_vpn === true || privacy.is_vpn === true
+        || data?.is_tor === true || privacy.is_tor === true
+        || data?.is_relay === true || privacy.is_relay === true,
       lookup_source: 'ipinfo-token'
     };
   } catch (coreError) {
@@ -162,7 +167,7 @@ const lookupIpCached = async (ip, token, referer) => {
   return value;
 };
 
-export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
+export async function lookupTrafficNetworkIntel(input, userAgent, origin, options = {}) {
   const token = getToken();
   const referer = normalizeReferer(origin)
     || normalizeReferer(process.env.IPINFO_REFERER)
@@ -173,8 +178,12 @@ export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
     .filter((value) => typeof value === 'string')
     .map((value) => value.trim())
     .filter(Boolean))].slice(0, MAX_LOOKUPS_PER_REQUEST);
-  const ips = submittedIps.filter((value) => isIP(value) !== 0);
+  const ips = submittedIps.filter((value) => isPublicIp(value));
   const invalidIps = submittedIps.filter((value) => isIP(value) === 0);
+  const privateIps = submittedIps.filter((value) => isIP(value) !== 0 && !isPublicIp(value));
+  const pinterestVerificationIps = new Set(Array.isArray(options?.verifyPinterestIps)
+    ? options.verifyPinterestIps.filter((value) => typeof value === 'string' && ips.includes(value))
+    : []);
   const results = Object.fromEntries(invalidIps.map((ip) => [ip, null]));
   let failedCount = invalidIps.length;
   const failureStatuses = new Map();
@@ -193,7 +202,9 @@ export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
         const status = Number.isInteger(error?.status) ? String(error.status) : 'network';
         failureStatuses.set(status, (failureStatuses.get(status) || 0) + 1);
       }
-      const verifiedPinterestHostname = await verifyPinterestCrawlerIp(ip);
+      const verifiedPinterestHostname = pinterestVerificationIps.has(ip)
+        ? await verifyPinterestCrawlerIp(ip)
+        : null;
       results[ip] = ipResult || (verifiedPinterestHostname ? {} : null);
       if (results[ip] && verifiedPinterestHostname) {
         results[ip] = {
@@ -229,6 +240,7 @@ export async function lookupTrafficNetworkIntel(input, userAgent, origin) {
     configured: true,
     provider: token ? 'ipinfo-token' : 'ipinfo-public',
     results,
+    private_ips: privateIps,
     failed_count: failedCount,
     failure_statuses: Object.fromEntries(failureStatuses),
     provider_blocked: failureStatuses.has('401') || failureStatuses.has('403') || failureStatuses.has('429')

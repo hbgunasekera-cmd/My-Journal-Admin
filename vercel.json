@@ -5,6 +5,9 @@
     },
     "api/gemini-batch.js": {
       "maxDuration": 60
+    },
+    "api/cron-traffic-asn.js": {
+      "maxDuration": 60
     }
   },
   "rewrites": [
@@ -21,6 +24,10 @@
     {
       "path": "/api/cron-refresh-tokens",
       "schedule": "0 0 1 * *"
+    },
+    {
+      "path": "/api/cron-traffic-asn",
+      "schedule": "0 3 * * *"
     }
   ]
 }

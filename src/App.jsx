@@ -433,7 +433,7 @@ const TRAFFIC_BOT_RULES = [
 // Require a specific browser or recognizable in-app browser token. Mozilla/5.0
 // and AppleWebKit alone are too generic to treat as evidence of a human visit.
 const TRAFFIC_BROWSER_UA_PATTERN = /(chrome\/|crios\/|version\/[\d.]+.*safari\/|firefox\/|fxios\/|edg(e|a|ios)?\/|opr\/|opera(?: mini| mobi)?\/|samsungbrowser\/|ucbrowser\/|miuibrowser\/|duckduckgo\/|brave\/|fban\/|fbav\/|fb_iab|instagram|threads|linkedinapp|tiktok|snapchat|gsa\/)/i;
-const TRAFFIC_HOSTING_ORG_PATTERN = /\b(amazon web services|amazon data services|aws|microsoft azure|google cloud|digitalocean|hetzner|ovh(?:cloud)?|vultr|linode|oracle cloud|alibaba cloud|tencent cloud|leaseweb|contabo|scaleway|m247|choopa|equinix metal|ibm cloud)\b/i;
+const TRAFFIC_HOSTING_ORG_PATTERN = /\b(amazon(?: web services| data services|\.com)?|aws|microsoft(?: azure| corporation| corp\.?)|google(?: cloud| llc)|digitalocean|hetzner|ovh(?:cloud)?|vultr|linode|oracle cloud|alibaba cloud|tencent cloud|leaseweb|contabo|scaleway|m247|choopa|equinix metal|ibm cloud|cloudflare|akamai|fastly)\b/i;
 const TRAFFIC_SOCIAL_PLATFORM_ORG_PATTERN = /\b(meta platforms?|facebook|pinterest|x corp(?:oration)?|twitter|bytedance|tiktok|flipboard|bluesky|mastodon)\b/i;
 const TRAFFIC_INFRASTRUCTURE_CITY_HINTS = new Set([
   'prineville|united states',
@@ -538,7 +538,8 @@ const getTrafficNetworkSignals = (visit = {}) => {
     visit.is_data_center,
     visit.is_hosting,
     visit.is_hosting_provider,
-    visit.is_hosting_ip
+    visit.is_hosting_ip,
+    visit.is_hosting_network
   ].some((value) => readTrafficFlag(value) === true);
   const asnDetails = visit.asn && typeof visit.asn === 'object'
     ? visit.asn
@@ -582,6 +583,7 @@ const getTrafficNetworkSignals = (visit = {}) => {
     visit.is_tor,
     visit.is_relay,
     visit.is_anonymous,
+    visit.is_anonymous_network,
     privacyDetails.is_proxy,
     privacyDetails.is_vpn,
     privacyDetails.is_tor,
@@ -695,10 +697,17 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const networkRecord = behaviorSignals.networkIntel && typeof behaviorSignals.networkIntel === 'object'
     ? { ...v, ...behaviorSignals.networkIntel }
     : v;
-  const { isHostingNetwork, isSocialPlatformNetwork, isAnonymousNetwork, isInfrastructureAssociatedLocation } = getTrafficNetworkSignals(networkRecord);
-  const needsNetworkReview = isHostingNetwork || isSocialPlatformNetwork || isAnonymousNetwork
-    || isInfrastructureAssociatedLocation || (pinterestBotSignature && !verifiedPinterestCrawler);
+  const {
+    isHostingNetwork,
+    isSocialPlatformNetwork,
+    isAnonymousNetwork,
+    isInfrastructureAssociatedLocation
+  } = getTrafficNetworkSignals(networkRecord);
+  const isServiceNetwork = isHostingNetwork || isSocialPlatformNetwork;
+  const needsNetworkReview = !isServiceNetwork && (isAnonymousNetwork
+    || isInfrastructureAssociatedLocation || (pinterestBotSignature && !verifiedPinterestCrawler));
   const isBot = Boolean(detectedBotSource)
+    || isServiceNetwork
     || verifiedPinterestCrawler
     || webdriverSignal
     || declaredAutomation
@@ -721,7 +730,15 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   if (normalizedUtmSource === 'scan_qr_random') {
     source = 'QR Scan - Random';
   } else if (isBot) {
-    source = detectedBotSource || (verifiedPinterestCrawler ? 'Pinterest Bot' : webdriverSignal ? 'Automated Browser' : highRequestRate ? 'High-Rate Session' : 'Automated Traffic');
+    source = detectedBotSource || (verifiedPinterestCrawler
+      ? 'Pinterest Bot'
+      : isServiceNetwork
+        ? 'ASN Service Network'
+        : webdriverSignal
+          ? 'Automated Browser'
+          : highRequestRate
+            ? 'High-Rate Session'
+            : 'Automated Traffic');
   } else if (
     utmSource.includes('newsletter') ||
     utmSource.includes('email') ||
@@ -784,6 +801,8 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
       ? `Recognized crawler or automation user-agent signature: ${detectedBotSource}. This is a signature match, not independent IP verification.`
       : verifiedPinterestCrawler
         ? `Pinterest crawler user-agent verified by reverse and forward DNS (${behaviorSignals.networkIntel?.verified_crawler_hostname || 'Pinterest domain'}).`
+      : isServiceNetwork
+        ? 'ASN or network ownership identifies hosting/cloud or social-platform service infrastructure. Counted as Automated service traffic.'
       : webdriverSignal
         ? 'The browser reported webdriver automation.'
         : highRequestRate
@@ -808,6 +827,8 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
     isHuman,
     classification,
     isHostingNetwork,
+    isSocialPlatformNetwork,
+    isServiceNetwork,
     isAnonymousNetwork,
     isInfrastructureAssociatedLocation,
     needsNetworkReview,
@@ -2207,8 +2228,10 @@ function App() {
   const [dashboardTrafficFetchError, setDashboardTrafficFetchError] = useState('');
   const [trafficNetworkIntel, setTrafficNetworkIntel] = useState({});
   const [trafficNetworkIntelStatus, setTrafficNetworkIntelStatus] = useState('idle');
+  const [trafficNetworkPersistenceConfigured, setTrafficNetworkPersistenceConfigured] = useState(null);
   const trafficNetworkIntelStatusRef = useRef('idle');
   const [trafficNetworkIntelRetryVersion, setTrafficNetworkIntelRetryVersion] = useState(0);
+  const [networkReviewExpanded, setNetworkReviewExpanded] = useState(false);
   const updateTrafficNetworkIntelStatus = (status) => {
     trafficNetworkIntelStatusRef.current = status;
     setTrafficNetworkIntelStatus(status);
@@ -2244,10 +2267,23 @@ function App() {
     const candidateVisits = [...analyticsData]
       .filter((visit) => getTrafficNetworkSignals(visit).isInfrastructureAssociatedLocation
         || /pinterestbot/i.test(String(visit?.user_agent || '')))
+      .filter((visit) => {
+        const storedStatus = String(visit?.network_check_status || '').trim().toLowerCase();
+        const lastCheckAt = Date.parse(visit?.network_checked_at || '');
+        if (storedStatus === 'unavailable'
+          && Number.isFinite(lastCheckAt)
+          && Date.now() - lastCheckAt < 24 * 60 * 60 * 1000) return false;
+        return !['checked', 'no-asn', 'no-ip', 'private-ip'].includes(storedStatus)
+          && !String(visit?.asn || '').trim();
+      })
       .sort((left, right) => Date.parse(right?.created_at || '') - Date.parse(left?.created_at || ''));
     const uniqueIps = [...new Set(candidateVisits
       .map((visit) => String(visit.ip_address || visit.client_ip || visit.ip || '').trim())
       .filter(Boolean))];
+    const pinterestBotIps = new Set(candidateVisits
+      .filter((visit) => /pinterestbot/i.test(String(visit?.user_agent || '')))
+      .map((visit) => String(visit.ip_address || visit.client_ip || visit.ip || '').trim())
+      .filter(Boolean));
     if (uniqueIps.length === 0) {
       updateTrafficNetworkIntelStatus(candidateVisits.length > 0 ? 'no-addresses' : 'not-needed');
       return undefined;
@@ -2268,7 +2304,11 @@ function App() {
     fetch('/api/gemini-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'network-intel', ips: selectedIps }),
+      body: JSON.stringify({
+        action: 'network-intel',
+        ips: selectedIps,
+        verifyPinterestIps: selectedIps.filter((ip) => pinterestBotIps.has(ip))
+      }),
       signal: controller.signal
     }).then(async (response) => {
       const responseContentType = response.headers.get('content-type') || '';
@@ -2295,6 +2335,7 @@ function App() {
         updateTrafficNetworkIntelStatus('not-configured');
         return;
       }
+      setTrafficNetworkPersistenceConfigured(payload.persistence_configured === true);
       const results = payload.results && typeof payload.results === 'object' ? payload.results : {};
       setTrafficNetworkIntel((current) => ({ ...current, ...results }));
       updateTrafficNetworkIntelStatus(payload.provider_blocked
@@ -8753,6 +8794,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification,
+        isHostingNetwork,
+        isSocialPlatformNetwork,
+        isServiceNetwork,
+        isAnonymousNetwork,
+        isInfrastructureAssociatedLocation,
         needsNetworkReview,
         classificationEvidence
       } = parseUATrafficSource(v, {
@@ -8787,6 +8833,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         isBot,
         isHuman,
         classification,
+        isHostingNetwork,
+        isSocialPlatformNetwork,
+        isServiceNetwork,
+        isAnonymousNetwork,
+        isInfrastructureAssociatedLocation,
         needsNetworkReview,
         classificationEvidence,
         networkIntel,
@@ -8902,10 +8953,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           ip,
           city: String(visit.city || 'Unknown').trim() || 'Unknown',
           country: String(visit.country || 'Unknown').trim() || 'Unknown',
-          asn: typeof intel.asn === 'string' ? intel.asn : asnDetails.asn || '',
-          owner: intel.asn_org || asnDetails.name || '',
-          domain: intel.asn_domain || asnDetails.domain || '',
-          networkType: intel.asn_type || asnDetails.type || ''
+          asn: visit.asn || (typeof intel.asn === 'string' ? intel.asn : asnDetails.asn || ''),
+          owner: visit.asn_org || intel.asn_org || asnDetails.name || '',
+          domain: visit.asn_domain || intel.asn_domain || asnDetails.domain || '',
+          networkType: visit.asn_type || intel.asn_type || asnDetails.type || ''
         };
       })
       .filter(Boolean)
@@ -8997,6 +9048,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       totalVisits: parsedData.length,
       humanVisitCount: humanVisits.length,
       networkReviewCount: parsedData.filter((visit) => visit.classification === 'Network Review').length,
+      serviceNetworkAutomatedCount: parsedData.filter((visit) => visit.isServiceNetwork).length,
       hostingNetworkVisitCount: parsedData.filter((visit) => visit.isHostingNetwork).length,
       anonymousNetworkVisitCount: parsedData.filter((visit) => visit.isAnonymousNetwork).length,
       infrastructureReviewCount: infrastructureReviewVisits.length,
@@ -11658,6 +11710,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         {activeTab === 'dashboard' && (() => {
           // Centralized Traffic calculations for sharing across Summary Bar & Traffic Block
           const trafficEntries = dashboardStats.trafficType || [];
+          const trafficTypeBreakdown = trafficEntries.some(([type]) => type === 'Network Review')
+            ? trafficEntries
+            : [...trafficEntries, ['Network Review', dashboardStats.networkReviewCount]];
           const realCount = trafficEntries.find(([type]) => type === 'Human')?.[1] || 0;
           const calculatedTotal = trafficEntries.reduce((acc, [, count]) => acc + count, 0);
           const humanClassifiedPercentage = calculatedTotal > 0
@@ -11895,8 +11950,29 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         Traffic Type
                       </p>
                       <div className="space-y-2">
-                        {(dashboardStats.trafficType || []).map(([type, count]) => {
+                        {trafficTypeBreakdown.map(([type, count]) => {
                           const isLatestTraffic = dashboardStats.latest?.classification === type;
+
+                          if (type === 'Network Review') {
+                            return (
+                              <button
+                                key={type}
+                                type="button"
+                                onClick={() => setNetworkReviewExpanded((expanded) => !expanded)}
+                                aria-expanded={networkReviewExpanded}
+                                aria-controls="traffic-network-review-details"
+                                aria-label={`Network Review: ${count.toLocaleString()} visits. ${networkReviewExpanded ? 'Hide' : 'Show'} details.`}
+                                title="Open network review details. Confirmed hosting/cloud and social-platform ASN traffic is counted as Automated."
+                                className="flex w-full items-center justify-between rounded-lg border border-amber-400/20 bg-amber-400/5 px-2 py-1.5 text-left text-[10px] font-bold transition hover:border-amber-300/40 hover:bg-amber-400/10"
+                              >
+                                <span className="inline-flex items-center gap-1.5 text-amber-300">
+                                  <Icon name={networkReviewExpanded ? 'chevron-up' : 'chevron-down'} className="h-3 w-3" />
+                                  Network Review
+                                </span>
+                                <span className="font-black tabular-nums text-white">{count.toLocaleString()}</span>
+                              </button>
+                            );
+                          }
 
                           return (
                             <div
@@ -11907,9 +11983,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                                 title={type === 'Human'
                                   ? 'Recognized browser, webdriver=false, and no recorded automation, hosting, anonymity, or infrastructure-location review signal.'
                                   : type === 'Automated'
-                                    ? 'Crawler or automation signature, webdriver flag, declared automation signal, or at least 24 visits in one minute.'
-                                    : type === 'Network Review'
-                                      ? 'Hosting/anonymous ASN metadata or a visit from a known infrastructure-associated city. These visits are not called bots without stronger evidence.'
+                                    ? 'Crawler or automation signature, webdriver flag, declared automation signal, at least 24 visits in one minute, or ASN-identified hosting/cloud/social-platform service traffic.'
                                       : 'Incomplete browser or network evidence; not enough information to confidently call the visit Human or Automated.'}
                                 className={
                                   type === 'Human'
@@ -11938,90 +12012,103 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       </div>
                     </div>
                   </div>
-                </div>
 
-                {dashboardStats.networkReviewCount > 0 && (
-                  <section className="lg:col-span-2 overflow-hidden rounded-[2rem] border border-amber-200 bg-white p-5 shadow-lg sm:p-7">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="max-w-3xl">
-                        <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Network Review</p>
-                        <h2 className="text-xl font-black tracking-tight text-slate-900 sm:text-2xl">Possible social platform or infrastructure signals</h2>
-                        <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                          These visits need more evidence before their source can be identified. A city or network match alone does not prove a visit is automated or identify a platform.
-                        </p>
-                      </div>
-                      <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-amber-950">
-                        <p className="text-2xl font-black tabular-nums">{dashboardStats.networkReviewCount.toLocaleString()}</p>
-                        <p className="text-[10px] font-black uppercase tracking-wider">visits to review</p>
-                      </div>
+                <div
+                  id="traffic-network-review-details"
+                  hidden={!networkReviewExpanded}
+                  className="relative z-10 mt-6 rounded-3xl border border-amber-300/20 bg-slate-800/70 p-4 sm:p-5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="max-w-3xl">
+                      <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-300">Network Review details</p>
+                      <p className="text-xs leading-relaxed text-slate-300">
+                        ASN-identified hosting, cloud, and social-platform service networks are counted as Automated. City-only or anonymous-network clues remain here because they do not establish that a visit was automated.
+                      </p>
                     </div>
+                    <div className="rounded-xl border border-amber-300/20 bg-amber-300/10 px-3 py-2 text-right text-amber-100">
+                      <p className="text-xl font-black tabular-nums">{dashboardStats.networkReviewCount.toLocaleString()}</p>
+                      <p className="text-[9px] font-black uppercase tracking-wider">unresolved visits</p>
+                    </div>
+                  </div>
 
-                    {dashboardStats.infrastructureReviewLocations.length > 0 && (
-                      <div className="mt-5">
-                        <p className="mb-2 text-xs font-black uppercase tracking-wide text-slate-500">Locations with the most review signals</p>
-                        <div className="flex flex-wrap gap-2">
-                          {dashboardStats.infrastructureReviewLocations.slice(0, 6).map(([location, count]) => (
-                            <span key={location} className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-950">
-                              {location} <span className="ml-1 tabular-nums text-amber-700">{count.toLocaleString()}</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed text-slate-700">
-                      {trafficNetworkIntelStatus === 'checking'
-                        ? 'Checking associated IPs against ASN data and Pinterest crawler DNS…'
+                  <div className="mt-4 rounded-2xl border border-slate-600/60 bg-slate-900/50 px-4 py-3 text-xs leading-relaxed text-slate-300">
+                    {dashboardStats.networkReviewCount === 0
+                      ? 'No unresolved network-review visits. ASN-identified service traffic is included in Automated.'
+                      : trafficNetworkIntelStatus === 'checking'
+                        ? 'Checking associated IPs against ASN data and Pinterest crawler DNS. Confirmed hosting/cloud or social-platform networks move to Automated.'
                         : trafficNetworkIntelStatus === 'no-addresses'
                           ? 'No source IP was logged for these visits, so ASN lookup cannot run. They remain in review.'
                           : trafficNetworkIntelStatus === 'not-configured'
-                            ? 'ASN lookup is not configured. These visits remain in review.'
+                            ? 'ASN lookup is not configured for this deployment. These visits remain in review.'
                             : trafficNetworkIntelStatus === 'error'
                               ? 'ASN lookup failed. These visits remain in review.'
                               : trafficNetworkIntelStatus === 'partial'
-                                ? 'Some ASN lookups were unavailable. Unresolved visits remain in review.'
-                                : 'Network ownership adds context but does not attribute a platform. Pinterest crawler labels require reverse and forward DNS verification.'}
-                      {Object.values(trafficNetworkIntel).some((intel) => intel?.lookup_source === 'ipinfo-public') && (
-                        <p className="mt-2 text-xs text-amber-800">
-                          Using IPinfo public ASN data. Hosting and privacy flags are unavailable on this fallback, and its 1,000-request daily limit is shared; configure IPINFO_TOKEN server-side for expanded network signals.
-                        </p>
-                      )}
-                      {trafficNetworkIntelStatus === 'error' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTrafficNetworkIntel({});
-                            updateTrafficNetworkIntelStatus('idle');
-                            setTrafficNetworkIntelRetryVersion((version) => version + 1);
-                          }}
-                          className="ml-3 mt-2 inline-flex rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-black text-amber-900 transition hover:bg-amber-100"
-                        >
-                          Retry ASN lookup
-                        </button>
-                      )}
-                    </div>
-
-                    {dashboardStats.networkReviewSamples.length > 0 && (
-                      <div className="mt-5">
-                        <p className="mb-3 text-xs font-black uppercase tracking-wide text-slate-500">Recent network samples · IP and ASN owner</p>
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                          {dashboardStats.networkReviewSamples.map((sample) => (
-                            <div key={sample.ip} className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-                              <p className="font-black text-slate-900">{sample.city}, {sample.country}</p>
-                              <p className="mt-1 break-all font-mono text-xs text-slate-500">{sample.ip}</p>
-                              <p className="mt-2 break-words leading-relaxed text-slate-700">
-                                {sample.owner || sample.asn || 'ASN details unavailable'}
-                                {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
-                                {sample.domain ? ` · ${sample.domain}` : ''}
-                                {sample.networkType ? ` · ${sample.networkType}` : ''}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
+                                ? 'Some ASN lookups were unavailable. Confirmed service networks move to Automated; unresolved visits remain here.'
+                                : 'ASN ownership adds service context. Pinterest crawler labels require reverse and forward DNS verification.'}
+                    {dashboardStats.serviceNetworkAutomatedCount > 0 && (
+                      <p className="mt-2 font-bold text-emerald-300">
+                        {dashboardStats.serviceNetworkAutomatedCount.toLocaleString()} visits with identified service-network ownership are included in Automated.
+                      </p>
                     )}
-                  </section>
-                )}
+                    {trafficNetworkPersistenceConfigured === false && (
+                      <p className="mt-2 text-amber-200">
+                        ASN results are available for this dashboard session but are not being saved. Configure the Supabase service key in the Admin server environment to persist them.
+                      </p>
+                    )}
+                    {Object.values(trafficNetworkIntel).some((intel) => intel?.lookup_source === 'ipinfo-public') && (
+                      <p className="mt-2 text-amber-200">
+                        Using IPinfo public ASN data. Hosting and privacy flags are unavailable on this fallback, and its shared daily request limit applies; configure IPINFO_TOKEN server-side for expanded network signals.
+                      </p>
+                    )}
+                    {trafficNetworkIntelStatus === 'error' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrafficNetworkIntel({});
+                          updateTrafficNetworkIntelStatus('idle');
+                          setTrafficNetworkIntelRetryVersion((version) => version + 1);
+                        }}
+                        className="mt-3 inline-flex rounded-lg border border-amber-300/40 bg-slate-800 px-3 py-1.5 text-xs font-black text-amber-100 transition hover:bg-slate-700"
+                      >
+                        Retry ASN lookup
+                      </button>
+                    )}
+                  </div>
+
+                  {dashboardStats.infrastructureReviewLocations.length > 0 && (
+                    <div className="mt-4">
+                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Locations with unresolved city signals</p>
+                      <div className="flex flex-wrap gap-2">
+                        {dashboardStats.infrastructureReviewLocations.slice(0, 6).map(([location, count]) => (
+                          <span key={location} className="rounded-full border border-amber-300/20 bg-amber-300/10 px-3 py-1.5 text-[10px] font-bold text-amber-100">
+                            {location} <span className="ml-1 tabular-nums text-amber-300">{count.toLocaleString()}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {dashboardStats.networkReviewSamples.length > 0 && (
+                    <div className="mt-4">
+                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Recent unresolved samples · IP and ASN owner</p>
+                      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                        {dashboardStats.networkReviewSamples.map((sample) => (
+                          <div key={sample.ip} className="min-w-0 rounded-xl border border-slate-600/60 bg-slate-900/50 px-3 py-2 text-xs">
+                            <p className="font-black text-slate-100">{sample.city}, {sample.country}</p>
+                            <p className="mt-1 break-all font-mono text-[10px] text-slate-400">{sample.ip}</p>
+                            <p className="mt-1 break-words leading-relaxed text-slate-300">
+                              {sample.owner || sample.asn || 'ASN details unavailable'}
+                              {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
+                              {sample.domain ? ` · ${sample.domain}` : ''}
+                              {sample.networkType ? ` · ${sample.networkType}` : ''}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                </div>
 
                 {/* 2. VISIT GEOGRAPHY MAP */}
                 <section className="lg:col-span-2 overflow-hidden rounded-[2.5rem] border border-orange-100 bg-white p-5 shadow-xl sm:p-7">

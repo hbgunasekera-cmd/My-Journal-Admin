@@ -1,6 +1,8 @@
 import { requireTrustedMutation } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
 import { lookupTrafficNetworkIntel } from '../server/traffic-network-intel.js';
+import { createSupabaseAdminClient } from '../server/supabase-admin.js';
+import { persistTrafficNetworkResults } from '../server/traffic-network-sync.js';
 import { getFactContext, getGroundedSources, getResearchPrompt, readText } from './generate-article.js';
 
 const GEMINI_BATCH_MODEL = process.env.GEMINI_BATCH_MODEL || 'gemini-2.5-flash';
@@ -481,9 +483,15 @@ async function handler(req, res) {
       const result = await lookupTrafficNetworkIntel(
         req.body?.ips,
         req.headers['user-agent'],
-        req.headers.origin
+        req.headers.origin,
+        { verifyPinterestIps: req.body?.verifyPinterestIps }
       );
-      return res.status(200).json(result);
+      const supabaseAdmin = createSupabaseAdminClient();
+      if (!supabaseAdmin) {
+        return res.status(200).json({ ...result, persistence_configured: false, persisted_count: 0 });
+      }
+      const persistedCount = await persistTrafficNetworkResults(supabaseAdmin, req.body?.ips, result.results);
+      return res.status(200).json({ ...result, persistence_configured: true, persisted_count: persistedCount });
     }
 
     if (action === 'create') {

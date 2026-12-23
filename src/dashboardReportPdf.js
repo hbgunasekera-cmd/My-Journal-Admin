@@ -571,6 +571,11 @@ export const createDashboardReportPdf = ({
   const automatedVisits = visits.filter((visit) => visit.isBot);
   const unclassifiedVisits = Math.max(0, totalVisits - humanVisits.length - automatedVisits.length);
   const networkReviewVisits = visits.filter((visit) => visit.classification === 'Network Review').length;
+  const unclassifiedOnlyVisits = visits.filter((visit) => visit.classification === 'Unclassified').length;
+  const serviceNetworkVisits = visits.filter((visit) => visit.isServiceNetwork).length;
+  const hostingNetworkVisits = visits.filter((visit) => visit.isHostingNetwork).length;
+  const socialPlatformNetworkVisits = visits.filter((visit) => visit.isSocialPlatformNetwork).length;
+  const anonymousNetworkVisits = visits.filter((visit) => visit.isAnonymousNetwork).length;
   const infrastructureCityReviewVisits = visits.filter((visit) => (
     visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation
   )).length;
@@ -578,6 +583,32 @@ export const createDashboardReportPdf = ({
     visits.filter((visit) => visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation),
     (visit) => String(visit.city || 'Unknown') + ', ' + String(visit.country || 'Unknown')
   );
+  const networkCheckCounts = visits.reduce((counts, visit) => {
+    const status = String(visit.network_check_status || '').trim().toLowerCase();
+    if (Object.hasOwn(counts, status)) counts[status] += 1;
+    else counts.unrecorded += 1;
+    return counts;
+  }, { checked: 0, 'no-asn': 0, 'no-ip': 0, unavailable: 0, 'private-ip': 0, pending: 0, unrecorded: 0 });
+  const asnOwners = new Map();
+  visits.forEach((visit) => {
+    const asn = String(visit.asn || '').trim();
+    const organization = String(visit.asn_org || '').trim();
+    if (!asn && !organization) return;
+    const classification = String(visit.classification || 'Unclassified');
+    const key = [asn, organization, classification].join('\u0000');
+    const row = asnOwners.get(key) || {
+      asn,
+      organization: organization || 'Organization unavailable',
+      networkType: String(visit.asn_type || 'Unspecified').trim() || 'Unspecified',
+      classification,
+      visits: 0
+    };
+    row.visits += 1;
+    asnOwners.set(key, row);
+  });
+  const asnOwnerRows = [...asnOwners.values()]
+    .sort((left, right) => right.visits - left.visits || left.organization.localeCompare(right.organization))
+    .slice(0, 10);
   const trend = buildTrend(visits, periodType, rangeStart);
   const countryCounts = makeCounts(humanVisits, (visit) => visit.country || 'Unknown');
   const cityCounts = makeCounts(humanVisits.filter((visit) => visit.city), (visit) => String(visit.city) + ', ' + String(visit.country || 'Unknown'));
@@ -658,7 +689,7 @@ export const createDashboardReportPdf = ({
   y += 75;
   y = heading('What stands out', MARGIN, y);
   const insights = [
-    totalVisits ? 'Traffic classification: ' + maxHumanPercent + '% human-classified visits (' + number(humanVisits.length) + '), ' + number(automatedVisits.length) + ' automated, and ' + number(unclassifiedVisits) + ' unclassified or review visits.' + (networkReviewVisits > 0 ? ' Includes ' + number(networkReviewVisits) + ' network-review visits (' + number(infrastructureCityReviewVisits) + ' city hints).' : '') : 'No website visit records were found for this reporting period.',
+    totalVisits ? 'Traffic classification: ' + maxHumanPercent + '% human-classified visits (' + number(humanVisits.length) + '), ' + number(automatedVisits.length) + ' automated, and ' + number(unclassifiedVisits) + ' unclassified or review visits.' + (serviceNetworkVisits > 0 ? ' ' + number(serviceNetworkVisits) + ' visits on identified hosting/cloud or social-platform networks are included in Automated.' : '') + (networkReviewVisits > 0 ? ' Includes ' + number(networkReviewVisits) + ' network-review visits (' + number(infrastructureCityReviewVisits) + ' city hints).' : '') : 'No website visit records were found for this reporting period.',
     leadingCountry ? 'Leading human-classified visit country: ' + leadingCountry.label + ' (' + number(leadingCountry.count) + ' visits).' : 'No human-classified visits had a country recorded.',
     leadingCategory && leadingCategory.count ? 'Most visited tracked content: ' + leadingCategory.label + ' (' + number(leadingCategory.count) + ' human-classified visits across articles, galleries, and videos).' : 'No human-classified visits matched the tracked article, gallery, or video routes.'
   ];
@@ -685,9 +716,81 @@ export const createDashboardReportPdf = ({
   y += 55;
   rect(MARGIN, y, CONTENT_WIDTH, 73, '#f7f9fc');
   text(MARGIN + 12, y + 10, 'How to read this report', 8, COLORS.navy, 'F2');
-  drawWrapped('Human-classified visits require a recognized browser and no automation, hosting, anonymity, or infrastructure-city review signal. Strong crawler signatures, stored automation flags, webdriver flags, and high-rate sessions count as automated; Pinterestbot requires reverse and forward DNS verification. Hosting ASN signals or infrastructure-associated cities go to Network Review, not Human; city or ASN alone does not prove a bot or attribute a visit to a social platform. Visits are page openings, not unique people. Geography includes human-classified visits only.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
+  drawWrapped('Human-classified visits require a recognized browser and no automation, hosting, anonymity, or infrastructure-city review signal. Strong crawler signatures, stored automation flags, webdriver flags, high-rate sessions, and ASN-identified hosting/cloud or social-platform service networks count as Automated. Pinterestbot requires reverse and forward DNS verification. City-only and anonymous-network signals remain in Network Review because they do not prove automation; generic ISP or business ASN ownership is not enough to label a visit Automated. Visits are page openings, not unique people. Geography includes human-classified visits only.', MARGIN + 12, y + 26, CONTENT_WIDTH - 24, 7.5, COLORS.muted, 11, 4);
 
-  // Page 2: classification trend chart plus a compact, machine-readable exact-count table.
+  // ASN and network classification details are included for the exact report
+  // period. Do not expose visitor IP addresses in the downloadable report.
+  y = beginPage('Network verification and ASN results', 'Server-enriched IPinfo results and the resulting traffic classification');
+  const networkMetricGap = 8;
+  const networkMetricWidth = (CONTENT_WIDTH - networkMetricGap * 3) / 4;
+  [
+    ['Visits w/ ASN', visits.filter((visit) => String(visit.asn || '').trim()).length, COLORS.blue],
+    ['Service-network', serviceNetworkVisits, COLORS.orange],
+    ['Network Review', networkReviewVisits, COLORS.purple],
+    ['Unclassified', unclassifiedOnlyVisits, COLORS.gray]
+  ].forEach((metric, index) => metricCard(MARGIN + index * (networkMetricWidth + networkMetricGap), y, networkMetricWidth, metric[0], metric[1], metric[2]));
+  y += 72;
+  y = heading('IPinfo lookup coverage', MARGIN, y);
+  const lookupRows = [
+    ['Completed with ASN', networkCheckCounts.checked],
+    ['Completed without ASN', networkCheckCounts['no-asn']],
+    ['Unavailable / retry later', networkCheckCounts.unavailable],
+    ['Pending', networkCheckCounts.pending],
+    ['Private IP or no IP', networkCheckCounts['private-ip'] + networkCheckCounts['no-ip']],
+    ['Lookup status not recorded', networkCheckCounts.unrecorded]
+  ];
+  const lookupColumnGap = 12;
+  const lookupColumnWidth = (CONTENT_WIDTH - lookupColumnGap) / 2;
+  lookupRows.forEach(([label, count], index) => {
+    const column = index % 2;
+    const row = Math.floor(index / 2);
+    const x = MARGIN + column * (lookupColumnWidth + lookupColumnGap);
+    const rowY = y + row * 25;
+    rect(x, rowY, lookupColumnWidth, 20, row % 2 ? '#f7f9fc' : '#f0f6fb');
+    text(x + 7, rowY + 5, label, 7.5, COLORS.ink);
+    text(x + lookupColumnWidth - 35, rowY + 5, number(count), 8, COLORS.navy, 'F2');
+  });
+  y += Math.ceil(lookupRows.length / 2) * 25 + 15;
+  y = heading('Network signal totals', MARGIN, y);
+  drawWrapped(
+    'Hosting/cloud network signal: ' + number(hostingNetworkVisits) + ' visits. Social-platform service network signal: ' + number(socialPlatformNetworkVisits) + ' visits. These network signal counts can overlap. Anonymous VPN, proxy, or relay signals: ' + number(anonymousNetworkVisits) + '. Infrastructure-associated city hints kept in Network Review: ' + number(infrastructureCityReviewVisits) + '.',
+    MARGIN, y, CONTENT_WIDTH, 8, COLORS.ink, 12, 3
+  );
+  y += 48;
+  y = heading('ASN organizations in this period', MARGIN, y);
+  if (!asnOwnerRows.length) {
+    text(MARGIN, y + 5, 'No ASN organization details are stored for visits in this period.', 8, COLORS.muted);
+    y += 24;
+  } else {
+    const asnColumns = [
+      { label: 'ASN / ORGANIZATION', width: 235 },
+      { label: 'NETWORK TYPE', width: 83 },
+      { label: 'CLASSIFICATION', width: 102 },
+      { label: 'VISITS', width: CONTENT_WIDTH - 420 }
+    ];
+    rect(MARGIN, y - 2, CONTENT_WIDTH, 17, '#edf3f8');
+    let columnX = MARGIN;
+    asnColumns.forEach((column) => {
+      text(columnX + 4, y + 1, column.label, 6.4, COLORS.navy, 'F2');
+      columnX += column.width;
+    });
+    y += 20;
+    asnOwnerRows.forEach((row, index) => {
+      const ownerLabel = (row.asn ? row.asn + '  ' : '') + row.organization;
+      drawWrapped(ownerLabel, MARGIN + 4, y, asnColumns[0].width - 8, 7, COLORS.ink, 8.5, 2);
+      text(MARGIN + asnColumns[0].width + 4, y + 2, toAscii(row.networkType).slice(0, 18), 6.8, COLORS.ink);
+      text(MARGIN + asnColumns[0].width + asnColumns[1].width + 4, y + 2, row.classification, 6.8, row.classification === 'Automated' ? COLORS.orange : COLORS.purple);
+      text(MARGIN + CONTENT_WIDTH - 35, y + 2, number(row.visits), 7, COLORS.ink, 'F2');
+      if (index % 2 === 1) rect(MARGIN, y + 16, CONTENT_WIDTH, 0.4, '#edf1f6');
+      y += 21;
+    });
+  }
+  const asnNoteY = Math.min(y + 8, PAGE_HEIGHT - 87);
+  rect(MARGIN, asnNoteY, CONTENT_WIDTH, 58, '#f7f9fc');
+  text(MARGIN + 10, asnNoteY + 8, 'Classification rules and limits', 8, COLORS.navy, 'F2');
+  drawWrapped('ASN/IPinfo checks are performed by the backend and their results are stored on page_visits. Counts here are visit records, not unique IP lookups; one IP result may update multiple visit records. Hosting/cloud and identified social-platform service networks count as Automated. A generic ISP/business ASN does not prove automation. VPN/proxy/relay and infrastructure-city hints remain in Network Review unless stronger evidence identifies automation. Human-classified is an estimate from available browser and network signals, not a count of verified individuals. The table omits visitor IP addresses.', MARGIN + 10, asnNoteY + 23, CONTENT_WIDTH - 20, 7.2, COLORS.muted, 10, 4);
+
+  // Traffic trend chart plus a compact, machine-readable exact-count table.
   y = beginPage('Website traffic over time', 'Distinct colors identify human-classified, automated, and review/unclassified visits');
   const classificationSeries = [
     { key: 'human', label: 'Human-classified', color: COLORS.blue },
@@ -707,7 +810,7 @@ export const createDashboardReportPdf = ({
     .join('; ');
   const reviewNote = [
     'Automated includes strong crawler/automation signatures, stored automation flags, webdriver signals, and high-rate sessions. Pinterestbot is automated only after reverse and forward DNS verification.',
-    'Network Review includes incomplete browser evidence, hosting or anonymous network signals, and infrastructure-associated city hints pending network verification.',
+    'Network Review includes anonymous-network signals, infrastructure-associated city hints, and unverified Pinterestbot matches. ASN-identified hosting/cloud and social-platform service networks move to Automated.',
     'Network-review visits: ' + number(networkReviewVisits) + '. Possible infrastructure city hints: ' + (reviewCitySummary || 'none') + '.',
     'City or ASN alone does not prove automation or identify a social platform; these visits remain outside Human until stronger evidence clears the review signal.'
   ].join(' ');
