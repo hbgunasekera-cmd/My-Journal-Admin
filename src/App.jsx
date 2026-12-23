@@ -11936,56 +11936,87 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                           );
                         })}
                       </div>
-                      {dashboardStats.networkReviewCount > 0 && (
-                        <div className="mt-3 border-t border-slate-700 pt-3 text-[9px] leading-relaxed text-amber-100">
-                          <p className="font-black uppercase tracking-wide">Network Review details · Possible social platform or infrastructure signals</p>
-                          <p className="mt-1 text-amber-100/80">
-                            {dashboardStats.infrastructureReviewLocations.slice(0, 4).map(([location, count]) => `${location} (${count.toLocaleString()})`).join(' · ')}
-                          </p>
-                          <p className="mt-1 text-amber-100/70">City and network labels are review hints, not bot proof or platform attribution. ASN ownership and request behavior are still needed. Pinterestbot matches remain here unless DNS verifies Pinterest ownership. {trafficNetworkIntelStatus === 'checking'
-                            ? 'Checking associated IPs against ASN data and Pinterest crawler DNS…'
-                            : trafficNetworkIntelStatus === 'no-addresses'
-                              ? 'No source IP was logged for these visits, so ASN lookup cannot run; they remain in review.'
-                            : trafficNetworkIntelStatus === 'not-configured'
-                              ? 'ASN lookup is not configured; these visits remain in review.'
-                              : trafficNetworkIntelStatus === 'error'
-                                ? 'ASN lookup failed; these visits remain in review.'
-                            : trafficNetworkIntelStatus === 'partial'
-                                  ? 'Some ASN lookups were unavailable; unresolved visits remain in review.'
-                                  : 'Network ownership adds context but does not attribute a platform. City hints clear only with end-user network evidence; Pinterest crawler labels require reverse and forward DNS verification.'}</p>
-                          {trafficNetworkIntelStatus === 'error' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTrafficNetworkIntel({});
-                                updateTrafficNetworkIntelStatus('idle');
-                                setTrafficNetworkIntelRetryVersion((version) => version + 1);
-                              }}
-                              className="mt-2 rounded-md border border-amber-200/30 px-2 py-1 text-[8px] font-black uppercase tracking-wide text-amber-50 transition hover:bg-amber-50/10"
-                            >
-                              Retry ASN lookup
-                            </button>
-                          )}
-                          {dashboardStats.networkReviewSamples.length > 0 && (
-                            <div className="mt-2 space-y-1 border-t border-amber-200/15 pt-2 text-[8px] leading-relaxed text-amber-50/80">
-                              <p className="font-black uppercase tracking-wide text-amber-100">Recent network samples · IP and ASN owner</p>
-                              {dashboardStats.networkReviewSamples.map((sample) => (
-                                <p key={sample.ip} className="break-words">
-                                  <span className="font-bold">{sample.city}, {sample.country}</span>
-                                  {' · '}{sample.ip}{' · '}
-                                  {sample.owner || sample.asn || 'ASN details unavailable'}
-                                  {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
-                                  {sample.domain ? ` · ${sample.domain}` : ''}
-                                  {sample.networkType ? ` · ${sample.networkType}` : ''}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
                     </div>
                   </div>
                 </div>
+
+                {dashboardStats.networkReviewCount > 0 && (
+                  <section className="lg:col-span-2 overflow-hidden rounded-[2rem] border border-amber-200 bg-white p-5 shadow-lg sm:p-7">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="max-w-3xl">
+                        <p className="mb-1 text-[10px] font-black uppercase tracking-widest text-amber-700">Network Review</p>
+                        <h2 className="text-xl font-black tracking-tight text-slate-900 sm:text-2xl">Possible social platform or infrastructure signals</h2>
+                        <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                          These visits need more evidence before their source can be identified. A city or network match alone does not prove a visit is automated or identify a platform.
+                        </p>
+                      </div>
+                      <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-amber-950">
+                        <p className="text-2xl font-black tabular-nums">{dashboardStats.networkReviewCount.toLocaleString()}</p>
+                        <p className="text-[10px] font-black uppercase tracking-wider">visits to review</p>
+                      </div>
+                    </div>
+
+                    {dashboardStats.infrastructureReviewLocations.length > 0 && (
+                      <div className="mt-5">
+                        <p className="mb-2 text-xs font-black uppercase tracking-wide text-slate-500">Locations with the most review signals</p>
+                        <div className="flex flex-wrap gap-2">
+                          {dashboardStats.infrastructureReviewLocations.slice(0, 6).map(([location, count]) => (
+                            <span key={location} className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-950">
+                              {location} <span className="ml-1 tabular-nums text-amber-700">{count.toLocaleString()}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed text-slate-700">
+                      {trafficNetworkIntelStatus === 'checking'
+                        ? 'Checking associated IPs against ASN data and Pinterest crawler DNS…'
+                        : trafficNetworkIntelStatus === 'no-addresses'
+                          ? 'No source IP was logged for these visits, so ASN lookup cannot run. They remain in review.'
+                          : trafficNetworkIntelStatus === 'not-configured'
+                            ? 'ASN lookup is not configured. These visits remain in review.'
+                            : trafficNetworkIntelStatus === 'error'
+                              ? 'ASN lookup failed. These visits remain in review.'
+                              : trafficNetworkIntelStatus === 'partial'
+                                ? 'Some ASN lookups were unavailable. Unresolved visits remain in review.'
+                                : 'Network ownership adds context but does not attribute a platform. Pinterest crawler labels require reverse and forward DNS verification.'}
+                      {trafficNetworkIntelStatus === 'error' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTrafficNetworkIntel({});
+                            updateTrafficNetworkIntelStatus('idle');
+                            setTrafficNetworkIntelRetryVersion((version) => version + 1);
+                          }}
+                          className="ml-3 mt-2 inline-flex rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-black text-amber-900 transition hover:bg-amber-100"
+                        >
+                          Retry ASN lookup
+                        </button>
+                      )}
+                    </div>
+
+                    {dashboardStats.networkReviewSamples.length > 0 && (
+                      <div className="mt-5">
+                        <p className="mb-3 text-xs font-black uppercase tracking-wide text-slate-500">Recent network samples · IP and ASN owner</p>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                          {dashboardStats.networkReviewSamples.map((sample) => (
+                            <div key={sample.ip} className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+                              <p className="font-black text-slate-900">{sample.city}, {sample.country}</p>
+                              <p className="mt-1 break-all font-mono text-xs text-slate-500">{sample.ip}</p>
+                              <p className="mt-2 break-words leading-relaxed text-slate-700">
+                                {sample.owner || sample.asn || 'ASN details unavailable'}
+                                {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
+                                {sample.domain ? ` · ${sample.domain}` : ''}
+                                {sample.networkType ? ` · ${sample.networkType}` : ''}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
 
                 {/* 2. VISIT GEOGRAPHY MAP */}
                 <section className="lg:col-span-2 overflow-hidden rounded-[2.5rem] border border-orange-100 bg-white p-5 shadow-xl sm:p-7">
