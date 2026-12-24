@@ -9351,6 +9351,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         periodType: dashboardReportPeriod,
         rangeStart,
         visits,
+        destinations: places,
         locationLikes: filterByPeriod(likesData),
         locationShares: filterByPeriod(sharesData),
         videoLikes: filterByPeriod(videoLikesData),

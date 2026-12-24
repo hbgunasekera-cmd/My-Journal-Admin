@@ -107,6 +107,106 @@ const getQrVisitDetails = (visit = {}) => {
   return { type, landingPage: displayLanding, key: `${type.toLowerCase()}\u0000${normalizedLanding}` };
 };
 
+const reportSlug = (value = '') => toAscii(value)
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, '-')
+  .replace(/^-+|-+$/g, '');
+
+const getReportPath = (record = {}) => String(record.normalizedPagePath || record.page_path || record.landing_url || '')
+  .split(/[?#]/)[0]
+  .trim()
+  .toLowerCase()
+  .replace(/\\+/g, '/')
+  .replace(/^https?:\/\/[^/]+/i, '')
+  .replace(/\/+$/, '') || '/';
+
+const getDestinationMatch = (record = {}, destinationById, destinationsBySlug) => {
+  const locationId = String(record.location_id || record.destination_id || '').trim();
+  if (locationId && destinationById.has(locationId)) return destinationById.get(locationId);
+
+  const path = getReportPath(record);
+  const parts = path.split('/').filter(Boolean);
+  const contentPart = /^(gallery|place|article|articles|video|videos)$/.test(parts[0] || '') ? parts.slice(1) : parts;
+  const normalizedPart = reportSlug(contentPart.join('-'));
+  if (!normalizedPart) return null;
+  const candidates = [...destinationsBySlug.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [slug, destination] of candidates) {
+    if (normalizedPart === slug) return destination;
+  }
+  return null;
+};
+
+const getHumanSourceLabel = (visit = {}) => {
+  const qr = getQrVisitDetails(visit);
+  if (qr) return qr.type;
+
+  const source = String(visit.source || '').trim();
+  const referrer = String(visit.referrer || '').trim();
+  let referrerHost = '';
+  try {
+    if (referrer) referrerHost = new URL(/^https?:\/\//i.test(referrer) ? referrer : `https://${referrer}`).hostname.replace(/^www\./i, '').toLowerCase();
+  } catch {
+    referrerHost = '';
+  }
+
+  if (/^search engine$/i.test(source)) {
+    return /(^|\.)google\./i.test(referrerHost) ? 'Google organic' : referrerHost ? `${referrerHost} organic` : 'Organic search';
+  }
+  if (/^direct$/i.test(source) && referrerHost && !/(^|\.)myjournalview\.com$/i.test(referrerHost)) {
+    return `Partner website: ${referrerHost}`;
+  }
+  return source || (referrerHost ? `Partner website: ${referrerHost}` : 'Direct');
+};
+
+const correlateQrFollowUpEvents = (qrScans, events, windowMs = 30 * 60 * 1000) => {
+  const bySession = new Map();
+  const byIp = new Map();
+  const addAnchor = (map, key, scan) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(scan);
+  };
+  qrScans.forEach((scan) => {
+    const timestamp = Date.parse(scan.created_at || '');
+    if (!Number.isFinite(timestamp)) return;
+    const anchor = { timestamp };
+    addAnchor(bySession, String(scan.session_id || '').trim(), anchor);
+    addAnchor(byIp, String(scan.ip_address || scan.client_ip || scan.ip || '').trim(), anchor);
+  });
+  const latestPriorAnchor = (anchors, timestamp) => {
+    if (!anchors) return null;
+    let selected = null;
+    for (const anchor of anchors) {
+      const delta = timestamp - anchor.timestamp;
+      if (delta > 0 && delta <= windowMs && (!selected || anchor.timestamp > selected.timestamp)) selected = anchor;
+    }
+    return selected;
+  };
+
+  const totals = { destinationViews: 0, galleryOpens: 0, locationLikes: 0, locationShares: 0, routePlannerVisits: 0, sessionMatched: 0, ipMatched: 0 };
+  (Array.isArray(events) ? events : []).forEach(({ record, kind }) => {
+    const timestamp = Date.parse(record?.created_at || '');
+    if (!Number.isFinite(timestamp)) return;
+    const sessionId = String(record?.session_id || '').trim();
+    const ip = String(record?.ip_address || record?.client_ip || record?.ip || '').trim();
+    const anchor = latestPriorAnchor(sessionId ? bySession.get(sessionId) : null, timestamp)
+      || latestPriorAnchor(ip ? byIp.get(ip) : null, timestamp);
+    if (!anchor) return;
+    if (sessionId && bySession.get(sessionId)?.includes(anchor)) totals.sessionMatched += 1;
+    else totals.ipMatched += 1;
+
+    if (kind === 'visit') {
+      const path = getReportPath(record);
+      const category = String(record?.category || '').toLowerCase();
+      if (path === '/route-planner' || path === '/plan' || /^route planner$/i.test(String(record?.page_path || ''))) totals.routePlannerVisits += 1;
+      else if (category === 'gallery' || /^\/(?:gallery)(?:\/|$)/.test(path)) totals.galleryOpens += 1;
+      else if (category === 'article' || /^\/(?:place|article|articles)(?:\/|$)/.test(path)) totals.destinationViews += 1;
+    } else if (kind === 'locationLike') totals.locationLikes += 1;
+    else if (kind === 'locationShare') totals.locationShares += 1;
+  });
+  return totals;
+};
+
 const buildTrend = (visits, periodType, rangeStart) => {
   const valid = visits.map((visit) => ({ visit, date: new Date(visit.created_at) }))
     .filter(({ date }) => Number.isFinite(date.getTime()));
@@ -301,6 +401,7 @@ export const createDashboardReportPdf = ({
   periodType,
   rangeStart,
   visits = [],
+  destinations = [],
   locationLikes = [],
   locationShares = [],
   videoLikes = [],
@@ -583,6 +684,14 @@ export const createDashboardReportPdf = ({
     visits.filter((visit) => visit.classification === 'Network Review' && visit.isInfrastructureAssociatedLocation),
     (visit) => String(visit.city || 'Unknown') + ', ' + String(visit.country || 'Unknown')
   );
+  const networkReviewReasonTotals = { infrastructureCity: 0, anonymousNetwork: 0, unverifiedCrawler: 0, other: 0 };
+  visits.filter((visit) => visit.classification === 'Network Review').forEach((visit) => {
+    const evidence = String(visit.classificationEvidence || '');
+    if (visit.isAnonymousNetwork) networkReviewReasonTotals.anonymousNetwork += 1;
+    else if (/pinterestbot user-agent matched.*did not verify/i.test(evidence)) networkReviewReasonTotals.unverifiedCrawler += 1;
+    else if (visit.isInfrastructureAssociatedLocation) networkReviewReasonTotals.infrastructureCity += 1;
+    else networkReviewReasonTotals.other += 1;
+  });
   const networkCheckCounts = visits.reduce((counts, visit) => {
     const status = String(visit.network_check_status || '').trim().toLowerCase();
     if (Object.hasOwn(counts, status)) counts[status] += 1;
@@ -638,8 +747,7 @@ export const createDashboardReportPdf = ({
     qrLandingGroups.set(qrDetails.key, row);
   });
   const qrLandingRows = [...qrLandingGroups.values()].sort((left, right) => right.total - left.total || left.type.localeCompare(right.type) || left.landingPage.localeCompare(right.landingPage));
-  const nonQrVisits = visits.filter((visit) => !getQrVisitDetails(visit));
-  const sourceCounts = makeCounts(nonQrVisits, (visit) => visit.source || 'Unclassified');
+  const sourceCounts = makeCounts(humanVisits, getHumanSourceLabel);
   const deviceCounts = makeCounts(visits, (visit) => visit.device || 'Unknown');
   const osCounts = makeCounts(visits, (visit) => visit.os || 'Unknown');
   const pageCounts = makeCounts(humanVisits, (visit) => visit.normalizedPagePath || visit.page_path || 'Unknown');
@@ -652,6 +760,109 @@ export const createDashboardReportPdf = ({
   const galleryTotal = categoryCounts[1].count;
   const videoTotal = categoryCounts[2].count;
   const engagementTrend = buildEngagementTrend(locationLikes, locationShares, comments, periodType, rangeStart);
+
+  const destinationById = new Map();
+  const destinationsBySlug = new Map();
+  const destinationRowsById = new Map();
+  (Array.isArray(destinations) ? destinations : []).forEach((destination) => {
+    if (!destination || !destination.place_name) return;
+    const id = String(destination.id || '').trim();
+    const slug = reportSlug(destination.slug || destination.location_slug || destination.place_name);
+    const row = {
+      id,
+      name: toAscii(destination.place_name),
+      placeVisits: 0,
+      galleryVisits: 0,
+      videoVisits: 0,
+      likes: 0,
+      shares: 0,
+      qrScans: 0
+    };
+    if (id) {
+      destinationById.set(id, destination);
+      destinationRowsById.set(id, row);
+    }
+    if (slug) destinationsBySlug.set(slug, destination);
+  });
+  const destinationRowFor = (destination) => {
+    if (!destination) return null;
+    const id = String(destination.id || '').trim();
+    if (id && destinationRowsById.has(id)) return destinationRowsById.get(id);
+    const slug = reportSlug(destination.slug || destination.location_slug || destination.place_name);
+    if (!slug) return null;
+    const row = [...destinationRowsById.values()].find((candidate) => reportSlug(candidate.name) === slug);
+    return row || null;
+  };
+  let unlinkedVideoVisits = 0;
+  let videoQrScans = 0;
+  let unassignedQrScans = 0;
+  humanVisits.forEach((visit) => {
+    const destination = getDestinationMatch(visit, destinationById, destinationsBySlug);
+    const row = destinationRowFor(destination);
+    if (visit.category === 'article' && row) row.placeVisits += 1;
+    else if (visit.category === 'gallery' && row) row.galleryVisits += 1;
+    else if (visit.category === 'video') {
+      if (row) row.videoVisits += 1;
+      else unlinkedVideoVisits += 1;
+    }
+    const qrDetails = getQrVisitDetails(visit);
+    if (qrDetails) {
+      if (row) row.qrScans += 1;
+      else {
+        unassignedQrScans += 1;
+        if (visit.category === 'video' || /^\/(?:videos?)(?:\/|$)/.test(getReportPath(visit))) videoQrScans += 1;
+      }
+    }
+  });
+  const resolveInteractionDestination = (record) => {
+    const related = relatedRecord(record, 'travel_bucket_list');
+    const id = String(record?.location_id || record?.destination_id || related?.id || '').trim();
+    if (id && destinationById.has(id)) return destinationById.get(id);
+    const slug = reportSlug(related?.place_name || record?.place_name || '');
+    return slug ? destinationsBySlug.get(slug) || null : null;
+  };
+  locationLikes.forEach((record) => {
+    const row = destinationRowFor(resolveInteractionDestination(record));
+    if (row) row.likes += 1;
+  });
+  locationShares.forEach((record) => {
+    const row = destinationRowFor(resolveInteractionDestination(record));
+    if (row) row.shares += 1;
+  });
+  const destinationPerformanceRows = [...destinationRowsById.values()]
+    .filter((row) => row.placeVisits || row.galleryVisits || row.videoVisits || row.likes || row.shares || row.qrScans)
+    .sort((left, right) => (right.placeVisits + right.galleryVisits + right.videoVisits + right.likes + right.shares + right.qrScans)
+      - (left.placeVisits + left.galleryVisits + left.videoVisits + left.likes + left.shares + left.qrScans) || left.name.localeCompare(right.name));
+  if (unlinkedVideoVisits || videoLikes.length || videoShares.length || videoQrScans) {
+    destinationPerformanceRows.push({
+      name: 'Video content without a place link',
+      placeVisits: 0,
+      galleryVisits: 0,
+      videoVisits: unlinkedVideoVisits,
+      likes: videoLikes.length,
+      shares: videoShares.length,
+      qrScans: videoQrScans
+    });
+  }
+  if (unassignedQrScans) {
+    destinationPerformanceRows.push({
+      name: 'QR scans not linked to a destination',
+      placeVisits: 0,
+      galleryVisits: 0,
+      videoVisits: 0,
+      likes: 0,
+      shares: 0,
+      qrScans: unassignedQrScans - videoQrScans
+    });
+  }
+
+  const humanQrScans = humanVisits.filter((visit) => getQrVisitDetails(visit));
+  const qrFollowUpEvents = [
+    ...humanVisits.filter((visit) => !getQrVisitDetails(visit)).map((record) => ({ record, kind: 'visit' })),
+    ...locationLikes.map((record) => ({ record, kind: 'locationLike' })),
+    ...locationShares.map((record) => ({ record, kind: 'locationShare' }))
+  ];
+  const qrFollowUps = correlateQrFollowUpEvents(humanQrScans, qrFollowUpEvents);
 
   const locationName = (record) => {
     if (String(record.type || '').trim().toLowerCase() === 'video') {
@@ -790,6 +1001,34 @@ export const createDashboardReportPdf = ({
   text(MARGIN + 10, asnNoteY + 8, 'Classification rules and limits', 8, COLORS.navy, 'F2');
   drawWrapped('ASN/IPinfo checks are performed by the backend and their results are stored on page_visits. Counts here are visit records, not unique IP lookups; one IP result may update multiple visit records. Hosting/cloud and identified social-platform service networks count as Automated. A generic ISP/business ASN does not prove automation. VPN/proxy/relay and infrastructure-city hints remain in Network Review unless stronger evidence identifies automation. Human-classified is an estimate from available browser and network signals, not a count of verified individuals. The table omits visitor IP addresses.', MARGIN + 10, asnNoteY + 23, CONTENT_WIDTH - 20, 7.2, COLORS.muted, 10, 4);
 
+  // Network Review stays a distinct, auditable category and is never rolled into Automated here.
+  y = beginPage('Network Review reasons', 'Review visits remain separate from Human and Automated classifications');
+  const networkReviewReasonRows = [
+    { label: 'Infrastructure-associated city hint', count: networkReviewReasonTotals.infrastructureCity, description: 'A city can host data-center infrastructure; the city alone does not establish automation.', color: COLORS.amber },
+    { label: 'Anonymous network signal', count: networkReviewReasonTotals.anonymousNetwork, description: 'VPN, proxy, relay, or anonymous-network metadata is present, without proof of a bot.', color: COLORS.purple },
+    { label: 'Unverified crawler identity', count: networkReviewReasonTotals.unverifiedCrawler, description: 'Pinterestbot-like user agent was not verified by reverse and forward DNS.', color: COLORS.orange },
+    { label: 'Other review reason', count: networkReviewReasonTotals.other, description: 'Insufficient or other evidence keeps the visit outside Human and Automated.', color: COLORS.gray }
+  ];
+  metricCard(MARGIN, y, CONTENT_WIDTH, 'Network Review visits', networkReviewVisits, COLORS.purple);
+  y += 64;
+  y = heading('Primary reason per review visit', MARGIN, y);
+  text(MARGIN, y, 'Reason', 7, COLORS.muted, 'F2');
+  text(MARGIN + CONTENT_WIDTH - 56, y, 'VISITS', 7, COLORS.muted, 'F2');
+  y += 15;
+  networkReviewReasonRows.forEach((entry, index) => {
+    rect(MARGIN, y, CONTENT_WIDTH, 48, index % 2 ? '#f7f9fc' : '#f0f6fb');
+    rect(MARGIN, y, 3, 48, entry.color);
+    text(MARGIN + 11, y + 6, entry.label, 8.5, COLORS.ink, 'F2');
+    text(MARGIN + CONTENT_WIDTH - 45, y + 6, number(entry.count), 9, COLORS.navy, 'F2');
+    drawWrapped(entry.description, MARGIN + 11, y + 23, CONTENT_WIDTH - 72, 7.2, COLORS.muted, 10, 2);
+    y += 55;
+  });
+  const reviewTotalCheck = networkReviewReasonRows.reduce((total, item) => total + item.count, 0);
+  drawWrapped(
+    'The four primary-reason counts sum to ' + number(reviewTotalCheck) + ' of ' + number(networkReviewVisits) + ' Network Review visits. Each record is assigned to one primary reason in this table (anonymous network, then unverified crawler, then infrastructure city, then other). A record may still carry more than one underlying signal. These records are not counted as Automated unless stronger automation or service-network evidence exists.',
+    MARGIN, Math.min(y + 4, PAGE_HEIGHT - 77), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 5
+  );
+
   // Traffic trend chart plus a compact, machine-readable exact-count table.
   y = beginPage('Website traffic over time', 'Distinct colors identify human-classified, automated, and review/unclassified visits');
   const classificationSeries = [
@@ -914,20 +1153,89 @@ export const createDashboardReportPdf = ({
     drawWrapped('Main Page means the Main Site QR landing on /. Gallery means a Location Gallery QR. Random URL is identified by utm_source=scan_qr_random. Other QR covers QR-attributed routes outside those groups. Counts include all visits and show Human-classified, Automated, and Unclassified/review splits.', MARGIN, qrNoteY, CONTENT_WIDTH, 7.2, COLORS.muted, 10, 4);
   }
 
+  y = beginPage('QR follow-up engagement', 'Follow-up activity linked to a human-classified QR scan in this report period');
+  const qrFollowUpCards = [
+    ['Destination views', qrFollowUps.destinationViews, COLORS.amber],
+    ['Gallery opens', qrFollowUps.galleryOpens, COLORS.orange],
+    ['Location likes', qrFollowUps.locationLikes, COLORS.green],
+    ['Location shares', qrFollowUps.locationShares, COLORS.blue],
+    ['Route Planner visits', qrFollowUps.routePlannerVisits, COLORS.purple]
+  ];
+  const qrFollowUpGap = 6;
+  const qrFollowUpWidth = (CONTENT_WIDTH - qrFollowUpGap * (qrFollowUpCards.length - 1)) / qrFollowUpCards.length;
+  qrFollowUpCards.forEach((metric, index) => metricCard(MARGIN + index * (qrFollowUpWidth + qrFollowUpGap), y, qrFollowUpWidth, metric[0], metric[1], metric[2]));
+  y += 78;
+  y = heading('Attribution coverage', MARGIN, y);
+  const correlatedTotal = qrFollowUps.sessionMatched + qrFollowUps.ipMatched;
+  const attributionRows = [
+    ['Events linked by shared session ID', qrFollowUps.sessionMatched],
+    ['Events linked by same IP within 30 minutes', qrFollowUps.ipMatched],
+    ['Total follow-up events linked', correlatedTotal]
+  ];
+  attributionRows.forEach(([label, count], index) => {
+    rect(MARGIN, y, CONTENT_WIDTH, 23, index % 2 ? '#f7f9fc' : '#f0f6fb');
+    text(MARGIN + 8, y + 6, label, 7.8, COLORS.ink, index === 2 ? 'F2' : 'F1');
+    text(MARGIN + CONTENT_WIDTH - 45, y + 6, number(count), 8, COLORS.navy, 'F2');
+    y += 27;
+  });
+  const qrAttributionNote = 'Counts show logged events after a QR scan, not unique people or proof that the scan caused the action. Session IDs are preferred when present. Current client event writes do not store a shared session ID, so same-IP matches within 30 minutes are estimates and may join different people on a shared network. No IP addresses are printed in this report.';
+  drawWrapped(qrAttributionNote, MARGIN, Math.min(y + 8, PAGE_HEIGHT - 72), CONTENT_WIDTH, 7.5, COLORS.muted, 11, 5);
+
+  // One combined table keeps location visits, galleries, interactions, and QR activity together.
+  const destinationRowsPerPage = 25;
+  const destinationPageCount = Math.max(1, Math.ceil(destinationPerformanceRows.length / destinationRowsPerPage));
+  for (let pageIndex = 0; pageIndex < destinationPageCount; pageIndex += 1) {
+    y = beginPage(pageIndex ? 'Destination performance - continued' : 'Destination performance', 'Human-classified visits and recorded engagement by destination');
+    const columns = [
+      { label: 'DESTINATION / CONTENT', key: 'name', width: 176 },
+      { label: 'PLACE', key: 'placeVisits', width: 54 },
+      { label: 'GALLERY', key: 'galleryVisits', width: 60 },
+      { label: 'VIDEO', key: 'videoVisits', width: 52 },
+      { label: 'LIKES', key: 'likes', width: 49 },
+      { label: 'SHARES', key: 'shares', width: 54 },
+      { label: 'QR SCANS', key: 'qrScans', width: CONTENT_WIDTH - 445 }
+    ];
+    rect(MARGIN, y - 2, CONTENT_WIDTH, 18, '#edf3f8');
+    let columnX = MARGIN;
+    columns.forEach((column) => {
+      text(columnX + 3, y + 1, column.label, 6.1, COLORS.navy, 'F2');
+      columnX += column.width;
+    });
+    y += 21;
+    const pageRows = destinationPerformanceRows.slice(pageIndex * destinationRowsPerPage, (pageIndex + 1) * destinationRowsPerPage);
+    if (!pageRows.length) {
+      text(MARGIN + 4, y + 4, 'No destination or content activity was recorded in this period.', 8, COLORS.muted);
+      y += 25;
+    }
+    pageRows.forEach((row, rowIndex) => {
+      columnX = MARGIN;
+      columns.forEach((column) => {
+        const isName = column.key === 'name';
+        const cell = isName ? toAscii(row.name).slice(0, 29) : number(row[column.key] || 0);
+        text(columnX + 3, y + 4, cell, isName ? 6.8 : 7, isName ? COLORS.ink : COLORS.navy, isName ? 'F1' : 'F2');
+        columnX += column.width;
+      });
+      line(MARGIN, y + 18, MARGIN + CONTENT_WIDTH, y + 18, rowIndex % 2 ? '#edf1f6' : '#dbe4ee', 0.35);
+      y += 22;
+    });
+    const destinationNoteY = Math.min(y + 9, PAGE_HEIGHT - 75);
+    drawWrapped('Place and gallery visits are assigned by saved destination slug or location ID. Video content without a stored place link appears in its own row. QR scans without a destination landing path are shown in an unassigned row. Visit columns include human-classified records only; likes and shares are counts from the saved interaction tables.', MARGIN, destinationNoteY, CONTENT_WIDTH, 7.4, COLORS.muted, 10.5, 5);
+  }
+
   // Audience profile: ranked summaries are easier to scan than copying every dashboard row.
-  y = beginPage('Audience and traffic profile', 'Geography is limited to human-classified visits; other breakdowns describe all logged visits');
+  y = beginPage('Audience and traffic profile', 'Geography and traffic-source counts use human-classified visits; device and operating-system counts include all visits');
   const gap = 24;
   const colWidth = (CONTENT_WIDTH - gap) / 2;
   let leftY = addRankList('Top countries', countryCounts, MARGIN, y, colWidth, { limit: 8, color: COLORS.orange, note: 'Human-classified visits only' });
   leftY = addRankList('Top cities', cityCounts, MARGIN, leftY + 5, colWidth, { limit: 8, color: COLORS.amber, note: 'Human-classified visits only; country shown with city' });
-  let rightY = addRankList('Traffic sources', sourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray] });
+  let rightY = addRankList('Human-only traffic sources', sourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray], note: 'Human-classified visits only; QR campaigns included' });
   rightY = addRankList('Devices', deviceCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.teal, COLORS.blue, COLORS.purple, COLORS.orange, COLORS.gray] });
   rightY = addRankList('Operating systems', osCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.purple, COLORS.blue, COLORS.green, COLORS.orange, COLORS.gray] });
   const profileBottom = Math.max(leftY, rightY);
   const definitionY = Math.min(profileBottom + 8, PAGE_HEIGHT - 93);
   rect(MARGIN, definitionY, CONTENT_WIDTH, 54, '#f7f9fc');
   text(MARGIN + 11, definitionY + 8, 'Classification note', 8, COLORS.navy, 'F2');
-  drawWrapped('Traffic sources list non-QR sources; device breakdowns include all visits. QR-attributed visits are detailed in the QR scan performance section. Geography excludes automated and unclassified records to reduce bot-driven location counts.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
+  drawWrapped('Traffic sources include human-classified Direct, search, partner, social, and QR campaign visits. Device and operating-system breakdowns include all logged visits. QR follow-up activity is summarized separately. Geography excludes automated, Network Review, and unclassified records.', MARGIN + 11, definitionY + 23, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 11, 3);
 
   // Engagement charts and exact interval counts mirror the Dashboard's daily/monthly view.
   y = beginPage('Likes, shares & comments', 'Likes and comments plus Article, Gallery, and Video share counts');
