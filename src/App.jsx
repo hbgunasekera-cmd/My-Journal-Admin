@@ -8940,6 +8940,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       infrastructureReviewVisits,
       (visit) => `${String(visit.city || 'Unknown').trim() || 'Unknown'}, ${String(visit.country || 'Unknown').trim() || 'Unknown'}`
     );
+    const networkCheckCompleteStatuses = new Set(['checked', 'no-asn', 'no-ip', 'private-ip']);
+    const networkCheckSummary = parsedData.reduce((summary, visit) => {
+      const ip = String(visit.ip_address || visit.client_ip || visit.ip || '').trim();
+      const sessionResult = ip ? trafficNetworkIntel[ip] : null;
+      const savedInSession = trafficNetworkPersistenceConfigured === true
+        && sessionResult && typeof sessionResult === 'object';
+      const status = String(visit.network_check_status || '').trim().toLowerCase();
+      if (networkCheckCompleteStatuses.has(status) || savedInSession) summary.completed += 1;
+      else summary.pending += 1;
+      return summary;
+    }, { completed: 0, pending: 0 });
     const reviewedIps = new Set();
     const networkReviewSamples = [...parsedData].reverse()
       .filter((visit) => visit.classification === 'Network Review')
@@ -8949,6 +8960,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         reviewedIps.add(ip);
         const intel = visit.networkIntel && typeof visit.networkIntel === 'object' ? visit.networkIntel : {};
         const asnDetails = intel.as && typeof intel.as === 'object' ? intel.as : {};
+        const storedStatus = String(visit.network_check_status || '').trim().toLowerCase();
+        const savedSessionLookup = trafficNetworkPersistenceConfigured === true
+          && trafficNetworkIntel[ip] && typeof trafficNetworkIntel[ip] === 'object';
         return {
           ip,
           city: String(visit.city || 'Unknown').trim() || 'Unknown',
@@ -8956,7 +8970,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
           asn: visit.asn || (typeof intel.asn === 'string' ? intel.asn : asnDetails.asn || ''),
           owner: visit.asn_org || intel.asn_org || asnDetails.name || '',
           domain: visit.asn_domain || intel.asn_domain || asnDetails.domain || '',
-          networkType: visit.asn_type || intel.asn_type || asnDetails.type || ''
+          networkType: visit.asn_type || intel.asn_type || asnDetails.type || '',
+          checkStatus: savedSessionLookup
+            ? (trafficNetworkIntel[ip].asn ? 'checked' : 'no-asn')
+            : storedStatus || 'pending'
         };
       })
       .filter(Boolean)
@@ -9048,6 +9065,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       totalVisits: parsedData.length,
       humanVisitCount: humanVisits.length,
       networkReviewCount: parsedData.filter((visit) => visit.classification === 'Network Review').length,
+      asnPendingVisitCount: networkCheckSummary.pending,
+      asnCompletedVisitCount: networkCheckSummary.completed,
       serviceNetworkAutomatedCount: parsedData.filter((visit) => visit.isServiceNetwork).length,
       hostingNetworkVisitCount: parsedData.filter((visit) => visit.isHostingNetwork).length,
       anonymousNetworkVisitCount: parsedData.filter((visit) => visit.isAnonymousNetwork).length,
@@ -9086,7 +9105,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       videoLikesSummary: aggregateVideoData(safeVideoLikes),
       videoSharesSummary: aggregateVideoData(safeVideoShares)
     };
-  }, [analyticsData, trafficNetworkIntel, trafficSessionAutomationSignals, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
+  }, [analyticsData, trafficNetworkIntel, trafficNetworkPersistenceConfigured, trafficSessionAutomationSignals, likesData, videoLikesData, videoSharesData, subscribersData, sharesData]);
 
   const engagementStats = React.useMemo(() => {
     const dailyByDate = new Map();
@@ -9288,9 +9307,11 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       });
 
       const visits = filterByPeriod(analyticsData).map((visit) => {
+        const visitIp = String(visit.ip_address || visit.client_ip || visit.ip || '').trim();
+        const sessionNetworkResult = visitIp ? trafficNetworkIntel[visitIp] : null;
         const traffic = parseUATrafficSource(visit, {
           highRequestRate: trafficSessionAutomationSignals.has(visit),
-          networkIntel: trafficNetworkIntel[String(visit.ip_address || visit.client_ip || visit.ip || '').trim()]
+          networkIntel: sessionNetworkResult
         });
         const ua = String(visit.user_agent || '').toLowerCase();
         let device = 'Desktop';
@@ -9311,6 +9332,10 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         return {
           ...visit,
           ...traffic,
+          network_check_status: trafficNetworkPersistenceConfigured === true
+            && sessionNetworkResult && typeof sessionNetworkResult === 'object'
+            ? (sessionNetworkResult.asn ? 'checked' : 'no-asn')
+            : visit.network_check_status,
           source: traffic.source || 'Direct',
           device,
           os,
@@ -12026,25 +12051,28 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       </p>
                     </div>
                     <div className="rounded-xl border border-amber-300/20 bg-amber-300/10 px-3 py-2 text-right text-amber-100">
-                      <p className="text-xl font-black tabular-nums">{dashboardStats.networkReviewCount.toLocaleString()}</p>
-                      <p className="text-[9px] font-black uppercase tracking-wider">unresolved visits</p>
+                      <p className="text-xl font-black tabular-nums">{dashboardStats.asnPendingVisitCount.toLocaleString()}</p>
+                      <p className="text-[9px] font-black uppercase tracking-wider">awaiting ASN check</p>
                     </div>
                   </div>
 
                   <div className="mt-4 rounded-2xl border border-slate-600/60 bg-slate-900/50 px-4 py-3 text-xs leading-relaxed text-slate-300">
-                    {dashboardStats.networkReviewCount === 0
-                      ? 'No unresolved network-review visits. ASN-identified service traffic is included in Automated.'
+                    {dashboardStats.asnPendingVisitCount === 0
+                      ? `No visit records are awaiting an ASN check. ${dashboardStats.asnCompletedVisitCount.toLocaleString()} records have a completed or terminal lookup status; ${dashboardStats.networkReviewCount.toLocaleString()} can still remain in Network Review when city or privacy clues do not establish automation.`
                       : trafficNetworkIntelStatus === 'checking'
-                        ? 'Checking associated IPs against ASN data and Pinterest crawler DNS. Confirmed hosting/cloud or social-platform networks move to Automated.'
+                        ? `Checking Dashboard candidates against ASN data and Pinterest crawler DNS. ${dashboardStats.asnPendingVisitCount.toLocaleString()} visit records remain pending or queued for retry; the scheduled backend job also processes pending records across the visits table.`
                         : trafficNetworkIntelStatus === 'no-addresses'
-                          ? 'No source IP was logged for these visits, so ASN lookup cannot run. They remain in review.'
+                          ? `No source IP was logged for some Dashboard candidates. ${dashboardStats.asnPendingVisitCount.toLocaleString()} visit records remain pending until the backend marks missing-IP rows or checks public IPs.`
                           : trafficNetworkIntelStatus === 'not-configured'
-                            ? 'ASN lookup is not configured for this deployment. These visits remain in review.'
+                            ? `ASN lookup is not configured for this deployment. ${dashboardStats.asnPendingVisitCount.toLocaleString()} visit records are awaiting checks.`
                             : trafficNetworkIntelStatus === 'error'
-                              ? 'ASN lookup failed. These visits remain in review.'
+                              ? `The current ASN lookup failed. ${dashboardStats.asnPendingVisitCount.toLocaleString()} visit records remain pending or queued for retry.`
                               : trafficNetworkIntelStatus === 'partial'
-                                ? 'Some ASN lookups were unavailable. Confirmed service networks move to Automated; unresolved visits remain here.'
-                                : 'ASN ownership adds service context. Pinterest crawler labels require reverse and forward DNS verification.'}
+                                ? `Some Dashboard ASN lookups were unavailable. Confirmed service networks move to Automated; ${dashboardStats.asnPendingVisitCount.toLocaleString()} visit records remain pending or queued for retry.`
+                                : `The badge counts visit records still awaiting or retrying an ASN check. ${dashboardStats.networkReviewCount.toLocaleString()} records are currently in Network Review; that count can remain after a lookup when evidence is inconclusive.`}
+                    <p className="mt-2 text-[10px] text-slate-400">
+                      {dashboardStats.asnCompletedVisitCount.toLocaleString()} visit records have a terminal lookup status · {dashboardStats.networkReviewCount.toLocaleString()} are still classified as Network Review.
+                    </p>
                     {dashboardStats.serviceNetworkAutomatedCount > 0 && (
                       <p className="mt-2 font-bold text-emerald-300">
                         {dashboardStats.serviceNetworkAutomatedCount.toLocaleString()} visits with identified service-network ownership are included in Automated.
@@ -12077,7 +12105,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                   {dashboardStats.infrastructureReviewLocations.length > 0 && (
                     <div className="mt-4">
-                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Locations with unresolved city signals</p>
+                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Infrastructure-associated city hints still in review</p>
                       <div className="flex flex-wrap gap-2">
                         {dashboardStats.infrastructureReviewLocations.slice(0, 6).map(([location, count]) => (
                           <span key={location} className="rounded-full border border-amber-300/20 bg-amber-300/10 px-3 py-1.5 text-[10px] font-bold text-amber-100">
@@ -12090,7 +12118,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                   {dashboardStats.networkReviewSamples.length > 0 && (
                     <div className="mt-4">
-                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Recent unresolved samples · IP and ASN owner</p>
+                      <p className="mb-2 text-[10px] font-black uppercase tracking-wide text-slate-400">Recent Network Review samples · IP and ASN owner</p>
                       <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                         {dashboardStats.networkReviewSamples.map((sample) => (
                           <div key={sample.ip} className="min-w-0 rounded-xl border border-slate-600/60 bg-slate-900/50 px-3 py-2 text-xs">
@@ -12101,6 +12129,19 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                               {sample.asn && sample.owner ? ` (${sample.asn})` : ''}
                               {sample.domain ? ` · ${sample.domain}` : ''}
                               {sample.networkType ? ` · ${sample.networkType}` : ''}
+                            </p>
+                            <p className="mt-1 text-[9px] text-slate-400">
+                              {sample.checkStatus === 'checked'
+                                ? 'ASN lookup complete'
+                                : sample.checkStatus === 'no-asn'
+                                  ? 'Lookup complete; no ASN was returned'
+                                  : sample.checkStatus === 'unavailable'
+                                    ? 'Lookup unavailable; queued for retry'
+                                    : sample.checkStatus === 'no-ip'
+                                      ? 'No visitor IP was recorded'
+                                      : sample.checkStatus === 'private-ip'
+                                        ? 'Private address; public ASN lookup unavailable'
+                                        : 'Awaiting ASN lookup'}
                             </p>
                           </div>
                         ))}
