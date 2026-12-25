@@ -16,6 +16,53 @@ const getGoogleImageAlternateUrl = (value) => {
   return null;
 };
 
+const getQueryString = (value) => (
+  typeof value === 'string'
+    ? value
+    : Array.isArray(value) && typeof value[0] === 'string'
+      ? value[0]
+      : ''
+);
+
+const normalizeMyJournalGalleryImageUrl = (value, requestQuery) => {
+  try {
+    const url = new URL(value);
+    if (!['www.myjournalview.com', 'myjournalview.com'].includes(url.hostname.toLowerCase())) return value;
+
+    const pageMatch = url.pathname.match(/^\/gallery\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?$/i);
+    if (pageMatch) {
+      const imageUrl = new URL('/api/gallery-photo', url.origin);
+      imageUrl.searchParams.set('slug', pageMatch[1]);
+      imageUrl.searchParams.set('filename', 'photo-00.jpg');
+      imageUrl.searchParams.set('cover', 'column');
+      imageUrl.searchParams.set('render', 'image');
+      return imageUrl.toString();
+    }
+    if (!/^\/api\/gallery-photo\/?$/i.test(url.pathname)) return value;
+
+    // Older share links left inner gallery parameters beside the outer `url`
+    // parameter. Restore only the known gallery fields, then validate the
+    // final URL normally. A bare gallery-photo request means the cover image.
+    for (const key of ['slug', 'filename', 'cover', 'render', 'v']) {
+      if (url.searchParams.has(key)) continue;
+      const forwardedValue = getQueryString(requestQuery?.[key]);
+      if (forwardedValue) url.searchParams.set(key, forwardedValue);
+    }
+    if (!url.searchParams.has('filename') && url.searchParams.has('slug')) {
+      url.searchParams.set('filename', 'photo-00.jpg');
+    }
+    if (!url.searchParams.has('cover') && url.searchParams.has('slug')) {
+      url.searchParams.set('cover', 'column');
+    }
+    if (!url.searchParams.has('render') && url.searchParams.has('slug')) {
+      url.searchParams.set('render', 'image');
+    }
+    return url.toString();
+  } catch {
+    return value;
+  }
+};
+
 const getSafeImageErrorSummary = (error) => {
   const status = Number(error?.status);
   if (Number.isInteger(status) && status > 0) return `HTTP ${status}`;
@@ -69,7 +116,10 @@ async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed.' });
   }
 
-  const rawUrl = typeof req.query?.url === 'string' ? req.query.url : '';
+  const rawUrl = normalizeMyJournalGalleryImageUrl(
+    typeof req.query?.url === 'string' ? req.query.url : '',
+    req.query
+  );
   if (!rawUrl) return res.status(400).json({ error: 'Missing image URL.' });
 
   try {
@@ -179,6 +229,12 @@ async function handler(req, res) {
         photo_kind: ['gallery', 'cover'].includes(req.query?.photo_kind) ? req.query.photo_kind : null,
         source_host: (() => {
           try { return new URL(rawUrl).hostname; } catch { return null; }
+        })(),
+        source_path: (() => {
+          try { return new URL(rawUrl).pathname; } catch { return null; }
+        })(),
+        source_query_keys: (() => {
+          try { return [...new URL(rawUrl).searchParams.keys()].sort(); } catch { return []; }
         })(),
         upstream_status: upstreamStatus || null,
         primary_status: Number(error?.primaryStatus) || null,

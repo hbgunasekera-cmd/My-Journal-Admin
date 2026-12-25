@@ -84,17 +84,16 @@ export function validateImageUrl(value) {
   const hostname = url.hostname.toLowerCase();
   const isMyJournalHost = ['www.myjournalview.com', 'myjournalview.com'].includes(hostname);
   const validPublicGalleryImage = isMyJournalHost
-    && /^\/gallery\/[a-z0-9]+(?:-[a-z0-9]+)*\/photo-00\.jpg$/i.test(url.pathname);
+    && /^\/gallery\/[a-z0-9]+(?:-[a-z0-9]+)*\/photo-0{1,4}\.jpg\/?$/i.test(url.pathname);
   const slug = url.searchParams.get('slug') || '';
-  const version = url.searchParams.get('v') || '';
   const renderMode = url.searchParams.get('render');
+  const filename = url.searchParams.get('filename');
   const validGalleryImageApi = isMyJournalHost
-    && url.pathname === '/api/gallery-photo'
+    && /^\/api\/gallery-photo\/?$/i.test(url.pathname)
     && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(slug)
-    && url.searchParams.get('filename') === 'photo-00.jpg'
-    && ['column', null].includes(url.searchParams.get('cover'))
-    && ['image', null].includes(renderMode)
-    && (!version || /^[a-f0-9]{16}$/i.test(version));
+    && /^photo-0{1,4}\.jpg$/i.test(filename || '')
+    && ['', 'column', null].includes(url.searchParams.get('cover'))
+    && ['image', 'download', 'copy', null].includes(renderMode);
   const isMyJournalGalleryProxy = validPublicGalleryImage || validGalleryImageApi;
   const allowedHost = isMyJournalGalleryProxy
     || IMAGE_HOSTS.has(hostname)
