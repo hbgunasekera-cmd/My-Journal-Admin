@@ -27,15 +27,16 @@ const getSafeImageErrorSummary = (error) => {
     'Image URL is invalid.',
     'The requested resource is not an image.',
     'Image exceeds the 10 MB limit.',
+    'Image exceeds the 24 MB limit.',
     'Image response had no body.',
     'Image redirect limit exceeded.'
   ];
   return safeMessages.includes(message) ? message : 'network or image fetch failed';
 };
 
-const fetchGooglePhotoImage = async (imageUrl, browserHeaders) => {
+const fetchGooglePhotoImage = async (imageUrl, browserHeaders, options) => {
   try {
-    return await fetchTrustedImage(imageUrl, browserHeaders);
+    return await fetchTrustedImage(imageUrl, browserHeaders, options);
   } catch (primaryError) {
     const alternateUrl = getGoogleImageAlternateUrl(imageUrl);
     const primaryStatus = Number(primaryError?.status);
@@ -49,7 +50,7 @@ const fetchGooglePhotoImage = async (imageUrl, browserHeaders) => {
     if (!canTryAlternate) throw primaryError;
 
     try {
-      return await fetchTrustedImage(alternateUrl, browserHeaders);
+      return await fetchTrustedImage(alternateUrl, browserHeaders, options);
     } catch (alternateError) {
       const combinedError = new Error(
         `Google Photos image fetch failed on both approved endpoints (${getSafeImageErrorSummary(primaryError)}; alternate endpoint: ${getSafeImageErrorSummary(alternateError)}).`
@@ -73,22 +74,26 @@ async function handler(req, res) {
 
   try {
     const parsedUrl = validateImageUrl(rawUrl);
-    // Keep Google Photos' supplied size suffix (for example =w1920-h1080).
-    // Replacing it with =s0 requests the full original and can exceed the
-    // migration's payload limit without improving the saved album photo.
+    const isOriginalDownload = req.query?.original === '1';
+    // Normal proxy requests keep Google Photos' supplied size suffix. The
+    // explicit original=1 download path requests =s0 for Unsplash exports.
     if (parsedUrl.hostname === 'googleusercontent.com'
       || parsedUrl.hostname.endsWith('.googleusercontent.com')
       || parsedUrl.hostname === 'photos.fife.usercontent.google.com') {
       const sizeSuffix = parsedUrl.pathname.match(/=([^/]+)$/)?.[1] || '';
-      if (!sizeSuffix) parsedUrl.pathname = `${parsedUrl.pathname}=w1920`;
+      if (isOriginalDownload) {
+        parsedUrl.pathname = sizeSuffix
+          ? `${parsedUrl.pathname.slice(0, -sizeSuffix.length)}s0`
+          : `${parsedUrl.pathname}=s0`;
+      } else if (!sizeSuffix) parsedUrl.pathname = `${parsedUrl.pathname}=w1920`;
       else if (/^s0$/i.test(sizeSuffix)) parsedUrl.pathname = `${parsedUrl.pathname.slice(0, -sizeSuffix.length)}w1920`;
     }
     const { buffer, contentType } = await fetchGooglePhotoImage(parsedUrl.toString(), {
       userAgent: req.headers['user-agent'],
       acceptLanguage: req.headers['accept-language'],
       referer: req.headers.referer
-    });
-    const shouldConvertToJpeg = req.query?.format === 'jpeg';
+    }, { maxBytes: isOriginalDownload ? 24 * 1024 * 1024 : undefined });
+    const shouldConvertToJpeg = !isOriginalDownload && req.query?.format === 'jpeg';
     const requestedWidth = Number.parseInt(req.query?.width, 10);
     const requestedHeight = Number.parseInt(req.query?.height, 10);
     const width = Number.isInteger(requestedWidth) && requestedWidth >= 128 && requestedWidth <= 5000
@@ -98,7 +103,7 @@ async function handler(req, res) {
       ? requestedHeight
       : 1080;
     const fit = ['cover', 'inside'].includes(req.query?.fit) ? req.query.fit : 'contain';
-    const shouldWatermark = req.query?.watermark === '1';
+    const shouldWatermark = !isOriginalDownload && req.query?.watermark === '1';
     const outputBuffer = shouldWatermark
       ? await addMyJournalWatermark(buffer, {
         resize: shouldConvertToJpeg ? { width, height, fit } : null,
@@ -122,8 +127,29 @@ async function handler(req, res) {
     res.setHeader('Content-Type', shouldConvertToJpeg || shouldWatermark ? 'image/jpeg' : contentType);
     res.setHeader('Content-Length', outputBuffer.length);
     if (shouldConvertToJpeg || shouldWatermark) res.setHeader('Content-Disposition', 'inline; filename="cover.jpg"');
+    if (isOriginalDownload) {
+      const metadata = await sharp(outputBuffer, { failOn: 'none' }).metadata();
+      const rotatesDimensions = [5, 6, 7, 8].includes(metadata.orientation);
+      const imageWidth = rotatesDimensions ? metadata.height : metadata.width;
+      const imageHeight = rotatesDimensions ? metadata.width : metadata.height;
+      const extensionByType = {
+        'image/jpeg': 'jpg',
+        'image/jpg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+        'image/avif': 'avif',
+        'image/gif': 'gif'
+      };
+      const extension = extensionByType[contentType] || 'img';
+      res.setHeader('Content-Disposition', `inline; filename="cover-original.${extension}"`);
+      if (Number.isInteger(imageWidth) && imageWidth > 0) res.setHeader('X-Image-Width', String(imageWidth));
+      if (Number.isInteger(imageHeight) && imageHeight > 0) res.setHeader('X-Image-Height', String(imageHeight));
+      if (Number.isInteger(imageWidth) && Number.isInteger(imageHeight)) {
+        res.setHeader('X-Image-Megapixels', ((imageWidth * imageHeight) / 1_000_000).toFixed(2));
+      }
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.setHeader('Cache-Control', isOriginalDownload ? 'no-store' : 'public, max-age=86400, immutable');
     if (req.method === 'HEAD') return res.status(200).end();
     return res.status(200).send(outputBuffer);
   } catch (error) {

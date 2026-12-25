@@ -82,13 +82,20 @@ export function validateImageUrl(value) {
   }
 
   const hostname = url.hostname.toLowerCase();
-  const isMyJournalGalleryProxy = hostname === 'www.myjournalview.com'
+  const isMyJournalHost = ['www.myjournalview.com', 'myjournalview.com'].includes(hostname);
+  const validPublicGalleryImage = isMyJournalHost
+    && /^\/gallery\/[a-z0-9]+(?:-[a-z0-9]+)*\/photo-00\.jpg$/i.test(url.pathname);
+  const slug = url.searchParams.get('slug') || '';
+  const version = url.searchParams.get('v') || '';
+  const renderMode = url.searchParams.get('render');
+  const validGalleryImageApi = isMyJournalHost
     && url.pathname === '/api/gallery-photo'
-    && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(url.searchParams.get('slug') || '')
+    && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(slug)
     && url.searchParams.get('filename') === 'photo-00.jpg'
-    && url.searchParams.get('cover') === 'column'
-    && url.searchParams.get('render') === 'image'
-    && /^[a-f0-9]{16}$/i.test(url.searchParams.get('v') || '');
+    && ['column', null].includes(url.searchParams.get('cover'))
+    && ['image', null].includes(renderMode)
+    && (!version || /^[a-f0-9]{16}$/i.test(version));
+  const isMyJournalGalleryProxy = validPublicGalleryImage || validGalleryImageApi;
   const allowedHost = isMyJournalGalleryProxy
     || IMAGE_HOSTS.has(hostname)
     || IMAGE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
@@ -136,7 +143,10 @@ function getTrustedBrowserReferer(value) {
   }
 }
 
-export async function fetchTrustedImage(value, browserHeaders = {}) {
+export async function fetchTrustedImage(value, browserHeaders = {}, { maxBytes = MAX_IMAGE_BYTES } = {}) {
+  const safeMaxBytes = Number.isInteger(maxBytes) && maxBytes >= MAX_IMAGE_BYTES && maxBytes <= 24 * 1024 * 1024
+    ? maxBytes
+    : MAX_IMAGE_BYTES;
   let url = validateImageUrl(value);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
@@ -174,7 +184,9 @@ export async function fetchTrustedImage(value, browserHeaders = {}) {
       const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       const contentLength = Number(response.headers.get('content-length') || 0);
       if (!contentType.startsWith('image/')) throw new Error('The requested resource is not an image.');
-      if (contentLength > MAX_IMAGE_BYTES) throw new Error('Image exceeds the 10 MB limit.');
+      if (contentLength > safeMaxBytes) {
+        throw new Error(`Image exceeds the ${Math.round(safeMaxBytes / (1024 * 1024))} MB limit.`);
+      }
       if (!response.body) throw new Error('Image response had no body.');
 
       const reader = response.body.getReader();
@@ -184,9 +196,9 @@ export async function fetchTrustedImage(value, browserHeaders = {}) {
         const { done, value } = await reader.read();
         if (done) break;
         totalBytes += value.byteLength;
-        if (totalBytes > MAX_IMAGE_BYTES) {
+        if (totalBytes > safeMaxBytes) {
           await reader.cancel();
-          throw new Error('Image exceeds the 10 MB limit.');
+          throw new Error(`Image exceeds the ${Math.round(safeMaxBytes / (1024 * 1024))} MB limit.`);
         }
         chunks.push(Buffer.from(value));
       }

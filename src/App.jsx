@@ -5789,7 +5789,10 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       await navigator.clipboard.writeText(clipboardText);
 
-      const proxyUrl = `/api/cover-image-proxy?format=jpeg&width=5000&height=5000&fit=inside&url=${encodeURIComponent(p.cover_photo_url)}`;
+      // Unsplash requires source images above 5 MP. Request the Google Photos
+      // original (or preserve the exact bytes already stored in Supabase),
+      // without watermarking, resizing, or recompressing it.
+      const proxyUrl = `/api/cover-image-proxy?original=1&url=${encodeURIComponent(p.cover_photo_url)}`;
       const response = await fetch(proxyUrl);
 
       if (!response.ok) {
@@ -5797,15 +5800,28 @@ const REFRESH_INTERVAL_SECONDS = 600;
       }
 
       const blob = await response.blob();
+      const imageWidth = Number(response.headers.get('x-image-width')) || 0;
+      const imageHeight = Number(response.headers.get('x-image-height')) || 0;
+      const imageMegapixels = Number(response.headers.get('x-image-megapixels'))
+        || (imageWidth && imageHeight ? (imageWidth * imageHeight) / 1_000_000 : 0);
+      const extensionByType = {
+        'image/jpeg': 'jpg',
+        'image/jpg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+        'image/avif': 'avif',
+        'image/gif': 'gif'
+      };
+      const fileExtension = extensionByType[blob.type.toLowerCase()] || 'img';
       const blobUrl = window.URL.createObjectURL(blob);
 
       const link = document.createElement("a");
       link.href = blobUrl;
-      link.download = `${generateCleanSlug(locationName)}-cover.jpg`;
+      link.download = `${generateCleanSlug(locationName)}-cover.${fileExtension}`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      window.URL.revokeObjectURL(blobUrl);
+      window.setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1000);
 
       const natureCategories = [
         "Waterfall", "Mountain", "Trail", "Viewpoint", "Beach",
@@ -5814,8 +5830,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       const unsplashTopic = natureCategories.includes(p.category) ? "nature" : "travel";
       const targetUrl = `https://unsplash.com/t/${unsplashTopic}?modal=%5B%22Uploader%22%2C%5B%22Publish%22%2C%7B%22value%22%3A%22${unsplashTopic}%22%7D%5D%5D`;
+      const belowUnsplashMinimum = imageMegapixels > 0 && imageMegapixels < 5;
 
-      const popup = window.open(
+      const popup = belowUnsplashMinimum ? null : window.open(
         targetUrl,
         "unsplash_submit",
         "width=800,height=750,scrollbars=yes,resizable=yes"
@@ -5832,7 +5849,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
 
       setToast?.({
         show: true,
-        msg: "Caption & tags copied, image downloaded, and Unsplash opened!"
+        msg: `Original image downloaded (${(blob.size / (1024 * 1024)).toFixed(2)} MB${imageWidth && imageHeight ? `, ${imageWidth} × ${imageHeight}px, ${imageMegapixels.toFixed(2)} MP` : ''}).${belowUnsplashMinimum ? ' It is below Unsplash’s 5 MP minimum, so the uploader was not opened and this location was not marked as published.' : popup ? ' Caption copied and Unsplash opened.' : ' Caption copied; open Unsplash to continue.'}`
       });
       setTimeout(() => setToast?.({ show: false, msg: "" }), 4000);
 

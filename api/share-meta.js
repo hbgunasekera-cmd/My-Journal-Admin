@@ -4,7 +4,7 @@ import { TwitterApi } from 'twitter-api-v2';
 import { fetchTrustedImage, requireTrustedMutation, validateImageUrl } from '../server/api-security.js';
 import { withApiErrorLogging } from '../server/error-logger.js';
 import { buildPublicGalleryCoverProxyUrlFromLink } from '../server/public-image-proxy.js';
-import { addMyJournalWatermark, buildWatermarkedCoverProxyUrl } from '../server/image-watermark.js';
+import { addMyJournalWatermark } from '../server/image-watermark.js';
 
 async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -116,10 +116,11 @@ async function handler(req, res) {
     if (!unblockableImageUrl) {
       return res.status(400).json({ error: 'A valid My Journal gallery link is required for the image preview.' });
     }
-    const watermarkedImageUrl = buildWatermarkedCoverProxyUrl(unblockableImageUrl);
-    if (!watermarkedImageUrl) {
-      return res.status(503).json({ error: 'The watermarked My Journal cover proxy is unavailable.' });
-    }
+    // The public gallery-photo endpoint already returns the branded JPEG.
+    // Give Meta that direct first-party image response instead of nesting it
+    // behind another proxy; this keeps the MIME type unambiguous and avoids
+    // applying the watermark twice.
+    const watermarkedImageUrl = unblockableImageUrl;
 
     // ==========================================
     // INSTAGRAM ROUTE (Dynamic Architecture Router)
