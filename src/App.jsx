@@ -5,6 +5,7 @@ import { generateCleanSlug } from './utils.js';
 import { sanitizeVideoTitle } from '../shared/videoTitle.js';
 import { logClientError } from './errorLogger.js';
 import { createDashboardReportPdf } from './dashboardReportPdf.js';
+import { createPhotographyPartnershipPdf } from './photographyPartnershipPdf.js';
 
 // Load the mapping stack only when a map is opened. These libraries account
 // for a large part of the initial bundle and are not needed on other tabs.
@@ -2381,6 +2382,9 @@ function App() {
   const [dashboardReportMonth, setDashboardReportMonth] = useState(() => toLocalMonthInputValue());
   const [dashboardReportYear, setDashboardReportYear] = useState(() => String(new Date().getFullYear()));
   const [dashboardReportGenerating, setDashboardReportGenerating] = useState(false);
+  const [photographyPartnershipGenerating, setPhotographyPartnershipGenerating] = useState(false);
+  const [photographyPartnershipNotice, setPhotographyPartnershipNotice] = useState('');
+  const photographyPartnershipFileInputRef = useRef(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [referenceArticleSearch, setReferenceArticleSearch] = useState('');
   const [referenceArticlesLoading, setReferenceArticlesLoading] = useState(false);
@@ -3532,6 +3536,140 @@ const REFRESH_INTERVAL_SECONDS = 600;
       ? getSupabaseLocationPhotoAssets(place)
       : getGoogleLocationPhotoAssets(place)
   );
+
+  const getPhotographyPartnershipLocations = (sourcePlaces = places) => (
+    sourcePlaces
+      .filter((place) => ['done', 'completed'].includes(String(place?.status || '').trim().toLowerCase()))
+      .filter((place) => String(place?.place_name || '').trim())
+      .map((place) => {
+        const slug = generateCleanSlug(place?.slug || place?.place_name || '');
+        const photoCount = getLocationPhotoAssets(place).length;
+        const galleryPath = `https://www.myjournalview.com/gallery/${slug}`;
+        const partnerTags = 'utm_source=media-partnership&utm_medium=partner-referral';
+        return {
+          ...place,
+          partnershipSlug: slug,
+          galleryUrl: `${galleryPath}?${partnerTags}`,
+          photoCount,
+          photoUrls: Array.from({ length: photoCount }, (_, index) => (
+            `${galleryPath}/photo-${String(index + 1).padStart(2, '0')}.jpg?render=image&wm=5&${partnerTags}`
+          ))
+        };
+      })
+      .filter((place) => place.partnershipSlug)
+      .sort((left, right) => String(left.place_name).localeCompare(String(right.place_name)))
+  );
+
+  const fetchPartnershipCoverJpeg = async (place) => {
+    const sourceUrl = buildMyJournalCoverImageUrl(place) || String(place?.cover_photo_url || '').trim();
+    if (!sourceUrl) return null;
+    const query = new URLSearchParams({
+      url: sourceUrl,
+      format: 'jpeg',
+      width: '480',
+      height: '320',
+      fit: 'cover'
+    });
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const response = await fetch(`/api/cover-image-proxy?${query.toString()}`, { signal: controller.signal });
+      if (!response.ok) return null;
+      const buffer = await response.arrayBuffer();
+      return new Uint8Array(buffer);
+    } catch (error) {
+      console.warn(`Could not load partnership cover for ${place?.place_name || 'location'}:`, error);
+      return null;
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+  };
+
+  const downloadPhotographyPartnershipPdf = async (requestedLocations, { missingNames = [], includePhotoUrls = false } = {}) => {
+    if (!Array.isArray(requestedLocations) || requestedLocations.length === 0) {
+      setPhotographyPartnershipNotice('No completed locations matched the requested list.');
+      triggerToast('No completed locations were available for this partnership PDF.');
+      return;
+    }
+
+    setPhotographyPartnershipGenerating(true);
+    setPhotographyPartnershipNotice(`Preparing ${requestedLocations.length} completed location${requestedLocations.length === 1 ? '' : 's'}...`);
+    try {
+      const preparedLocations = new Array(requestedLocations.length);
+      let nextIndex = 0;
+      const workerCount = Math.min(2, requestedLocations.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < requestedLocations.length) {
+          const index = nextIndex;
+          nextIndex += 1;
+          const location = requestedLocations[index];
+          const coverJpeg = await fetchPartnershipCoverJpeg(location);
+          preparedLocations[index] = { ...location, coverJpeg };
+        }
+      }));
+
+      const pdf = createPhotographyPartnershipPdf({ locations: preparedLocations, includePhotoUrls });
+      const objectUrl = URL.createObjectURL(pdf);
+      const link = document.createElement('a');
+      const date = new Date().toISOString().slice(0, 10);
+      link.href = objectUrl;
+      link.download = `my-journal-photography-partnerships-${date}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+
+      const coversMissing = preparedLocations.filter((location) => !location.coverJpeg).length;
+      const skipped = missingNames.length;
+      const statusParts = [`Downloaded a PDF for ${preparedLocations.length} completed location${preparedLocations.length === 1 ? '' : 's'}.`];
+      if (coversMissing) statusParts.push(`${coversMissing} cover${coversMissing === 1 ? '' : 's'} could not be loaded and appear as placeholders`);
+      if (skipped) statusParts.push(`${skipped} uploaded name${skipped === 1 ? '' : 's'} did not match a completed location`);
+      setPhotographyPartnershipNotice(statusParts.join(' '));
+      triggerToast(`Photography partnership PDF downloaded for ${preparedLocations.length} location${preparedLocations.length === 1 ? '' : 's'}.`);
+    } catch (error) {
+      console.error('Photography partnership PDF generation failed:', error);
+      setPhotographyPartnershipNotice('The PDF could not be created. Please retry.');
+      triggerToast('Could not create the photography partnership PDF.');
+    } finally {
+      setPhotographyPartnershipGenerating(false);
+    }
+  };
+
+  const handlePhotographyPartnershipLocationFile = async (event) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file) return;
+    try {
+      const content = (await file.text()).replace(/^\uFEFF/, '');
+      const requestedNames = content.split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
+      if (!requestedNames.length) {
+        setPhotographyPartnershipNotice('The uploaded text file did not contain any location names.');
+        return;
+      }
+
+      const completedLocations = getPhotographyPartnershipLocations();
+      const byKey = new Map();
+      completedLocations.forEach((place) => {
+        [place.partnershipSlug, generateCleanSlug(place.place_name)].forEach((key) => {
+          if (key && !byKey.has(key)) byKey.set(key, place);
+        });
+      });
+      const matched = new Map();
+      const missingNames = [];
+      requestedNames.forEach((name) => {
+        const key = generateCleanSlug(name);
+        const place = byKey.get(key);
+        if (!place) missingNames.push(name);
+        else matched.set(String(place.id || place.partnershipSlug), place);
+      });
+      await downloadPhotographyPartnershipPdf([...matched.values()], { missingNames, includePhotoUrls: true });
+    } catch (error) {
+      console.error('Could not read partnership location list:', error);
+      setPhotographyPartnershipNotice('The text file could not be read. Upload a UTF-8 .txt file with one location name or slug per line.');
+    }
+  };
 
   const isExpectedSupabasePhotoFile = (storedUrl, photo) => {
     const filename = getSupabasePhotoFilename(storedUrl);
@@ -10208,6 +10346,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     || photoTransferInProgress
     || qrGenerationInProgress
   );
+  const photographyPartnershipLocations = getPhotographyPartnershipLocations();
 
   return (
     <div className="flex flex-col h-screen bg-slate-50">
@@ -13139,6 +13278,61 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                 </div>
               </section>
             </div>
+
+            <section className="mt-5 rounded-3xl border border-slate-800 bg-[#07101f] p-5 text-white shadow-sm sm:p-6" aria-labelledby="photography-partnerships-title">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="max-w-3xl">
+                  <span className="inline-flex items-center gap-2 rounded-full border border-emerald-300/25 bg-white/5 px-3 py-1 text-[8px] font-black uppercase tracking-[0.18em] text-emerald-200">
+                    <Icon name="camera" className="h-3 w-3" /> Media & photography partnerships
+                  </span>
+                  <h3 id="photography-partnerships-title" className="mt-3 text-lg font-black tracking-tight text-white">Photography partnerships</h3>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                    Create a partner-ready PDF with destination covers, categories, gallery links, and embedding instructions. Selected-location PDFs also include every individual photo URL.
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-emerald-300/20 bg-white/5 px-4 py-3 text-right">
+                  <p className="text-[8px] font-black uppercase tracking-wider text-slate-400">Completed locations</p>
+                  <p className="mt-1 text-xl font-black text-emerald-200">{photographyPartnershipLocations.length.toLocaleString()}</p>
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void downloadPhotographyPartnershipPdf(photographyPartnershipLocations)}
+                  disabled={photographyPartnershipGenerating || !mapDataLoaded || photographyPartnershipLocations.length === 0}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-[9px] font-black uppercase tracking-wide text-[#062219] shadow-lg shadow-emerald-950/20 transition hover:bg-emerald-400 disabled:cursor-wait disabled:opacity-50"
+                >
+                  <Icon name={photographyPartnershipGenerating ? 'refresh-cw' : 'download'} className={`h-4 w-4 ${photographyPartnershipGenerating ? 'animate-spin' : ''}`} />
+                  {photographyPartnershipGenerating ? 'Creating partnership PDF…' : 'Download all completed galleries'}
+                </button>
+                <input
+                  ref={photographyPartnershipFileInputRef}
+                  type="file"
+                  accept=".txt,text/plain"
+                  className="hidden"
+                  onChange={(event) => void handlePhotographyPartnershipLocationFile(event)}
+                  aria-label="Upload a text file with location names or slugs"
+                />
+                <button
+                  type="button"
+                  onClick={() => photographyPartnershipFileInputRef.current?.click()}
+                  disabled={photographyPartnershipGenerating || !mapDataLoaded}
+                  className="inline-flex items-center gap-2 rounded-xl border border-slate-600 bg-white/5 px-4 py-3 text-[9px] font-black uppercase tracking-wide text-slate-100 transition hover:border-slate-400 hover:bg-white/10 disabled:cursor-wait disabled:opacity-50"
+                >
+                  <Icon name="upload" className="h-4 w-4" /> Upload location list (.txt)
+                </button>
+              </div>
+
+              <p className="mt-3 max-w-4xl text-[9px] leading-relaxed text-slate-400">
+                The text file should contain one location name or slug per line. The all-locations PDF includes each tagged gallery link only; selected-location PDFs also list each individual photo URL. The links use <code className="text-emerald-200">utm_source=media-partnership&amp;utm_medium=partner-referral</code>.
+              </p>
+              {photographyPartnershipNotice && (
+                <p className="mt-3 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-[10px] leading-relaxed text-slate-200" role="status">
+                  {photographyPartnershipNotice}
+                </p>
+              )}
+            </section>
           </div>
         </section>
       )}
