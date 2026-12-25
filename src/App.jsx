@@ -659,13 +659,6 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const rawPath = String(v.page_path || v.landing_url || v.landing_page || 'Unknown').toLowerCase();
   let queryUtmSource = '';
   let queryUtmMedium = '';
-  let landingPath = rawPath.split(/[?#]/)[0];
-  try {
-    const primaryLanding = new URL(String(v.page_path || v.landing_url || v.landing_page || ''), 'https://www.myjournalview.com');
-    landingPath = primaryLanding.pathname.toLowerCase().replace(/\/+$/, '') || '/';
-  } catch {
-    // Keep the path-only fallback for malformed stored URLs.
-  }
   [v.page_path, v.landing_url, v.landing_page].filter(Boolean).forEach((candidate) => {
     try {
       const landing = new URL(String(candidate), 'https://www.myjournalview.com');
@@ -675,25 +668,11 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
       // Continue checking the other saved URL/path fields for UTM values.
     }
   });
-  const utmSource = String(v.utm_source || queryUtmSource || v.source || '').trim().toLowerCase();
+  const utmSource = String(v.utm_source || queryUtmSource || '').trim().toLowerCase();
+  const storedSource = String(v.source || '').trim();
   const normalizedUtmSource = utmSource.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
   const utmMedium = String(v.utm_medium || v.medium || queryUtmMedium || '').trim().toLowerCase();
-  const normalizedUtmMedium = utmMedium.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const isQrUtmSource = /(?:^|_)(?:qr|qrcode)(?:_|$)/.test(normalizedUtmSource);
-  const hasMediaPartnershipLabel = [v.source, v.page_path, v.landing_url, v.landing_page].some((value) =>
-    String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') === 'media_partnership'
-  );
-  const isMediaLandingPage = landingPath === '/media' || [v.page_path, v.landing_url, v.landing_page].some((candidate) => {
-    if (!candidate) return false;
-    try {
-      return new URL(String(candidate), 'https://www.myjournalview.com').pathname.toLowerCase().replace(/\/+$/, '') === '/media';
-    } catch {
-      return false;
-    }
-  });
-  const isMediaPartnership = (
-    normalizedUtmSource === 'media_partnership' && normalizedUtmMedium === 'partner_referral'
-  ) || isMediaLandingPage || hasMediaPartnershipLabel;
+  const isMediaPartnership = normalizedUtmSource === 'media_partnership';
   const subscriberToken = v.subscriber_email || v.sub_id || '';
   const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   const pinterestBotSignature = lowerUA.includes('pinterestbot');
@@ -757,7 +736,7 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   let source;
   if (normalizedUtmSource === 'scan_qr_random') {
     source = 'QR Scan - Random';
-  } else if (isMediaPartnership && !isQrUtmSource) {
+  } else if (isMediaPartnership) {
     source = 'Media Partnership';
   } else if (isBot) {
     source = detectedBotSource || (verifiedPinterestCrawler
@@ -791,6 +770,8 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
     else if (utmSource.includes('instagram') || utmSource.includes('ig')) source = 'Instagram';
     else if (utmSource.includes('twitter') || utmSource.includes('x')) source = 'Twitter(X)';
     else source = utmSource.charAt(0).toUpperCase() + utmSource.slice(1);
+  } else if (storedSource && storedSource.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') !== 'media_partnership') {
+    source = storedSource;
   } else if (
     referrer.includes('google.') || referrer.includes('bing.com') ||
     referrer.includes('duckduckgo.com') || referrer.includes('yahoo.com') ||
@@ -1804,10 +1785,7 @@ const MetricColumn = ({ title, data, highlightValue }) => {
         {title}
       </p>
       <div ref={listRef} className="space-y-2 max-h-48 overflow-y-auto no-scrollbar">
-        {((data || []).filter(([, count]) => count > 0)
-          .sort((left, right) => title === 'Source'
-            ? Number(String(right[0]).trim().toLowerCase() === 'media partnership') - Number(String(left[0]).trim().toLowerCase() === 'media partnership')
-            : 0))
+        {(data || []).filter(([, count]) => count > 0)
           .map(([name, count]) => {
             const isLatest = highlightValue && name === highlightValue;
             const visitHistoryKey = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -1815,19 +1793,16 @@ const MetricColumn = ({ title, data, highlightValue }) => {
               && GREEN_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
             const isPurpleVisitHistoryEntry = title === 'Visit History'
               && PURPLE_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
-            const isPartnershipSource = title === 'Source'
-              && String(name || '').trim().toLowerCase() === 'media partnership';
-
             return (
               <div
                 key={name}
                 ref={isLatest ? highlightedRowRef : null}
-                className={`flex justify-between text-[10px] font-bold group ${isPartnershipSource ? 'rounded-md border-l-2 border-violet-400 bg-violet-500/10 px-2 py-1' : ''}`}
+                className="flex justify-between text-[10px] font-bold group"
               >
-                <span className={`truncate pr-2 transition-colors ${isPartnershipSource ? 'text-violet-300' : isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'}`}>
+                <span className={`truncate pr-2 transition-colors ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'}`}>
                   {formatPageName(name)}
                 </span>
-                <span className={`font-black ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isPartnershipSource ? 'text-violet-300' : isLatest ? 'text-orange-500' : 'text-white'}`}>
+                <span className={`font-black ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-white'}`}>
                   {count}
                 </span>
               </div>
