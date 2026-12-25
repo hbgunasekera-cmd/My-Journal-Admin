@@ -142,6 +142,9 @@ const getHumanSourceLabel = (visit = {}) => {
 
   const source = String(visit.source || '').trim();
   const normalizedSource = source.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const hasMediaPartnershipLabel = [visit.source, visit.page_path, visit.landing_url, visit.landing_page].some((value) =>
+    String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') === 'media_partnership'
+  );
   let utmSource = String(visit.utm_source || '').trim().toLowerCase();
   let utmMedium = String(visit.utm_medium || visit.medium || '').trim().toLowerCase();
   let landingPath = '';
@@ -171,7 +174,8 @@ const getHumanSourceLabel = (visit = {}) => {
     }
   });
   if (
-    normalizedSource === 'media_partnership'
+    hasMediaPartnershipLabel
+    || normalizedSource === 'media_partnership'
     || (normalizedUtmSource === 'media_partnership' && normalizedUtmMedium === 'partner_referral')
     || isMediaLandingPage
   ) return 'Media Partnership';
@@ -797,7 +801,12 @@ export const createDashboardReportPdf = ({
   }
   const deviceCounts = makeCounts(visits, (visit) => visit.device || 'Unknown');
   const osCounts = makeCounts(visits, (visit) => visit.os || 'Unknown');
-  const pageCounts = makeCounts(humanVisits, (visit) => visit.normalizedPagePath || visit.page_path || 'Unknown');
+  const pageCounts = makeCounts(humanVisits, (visit) => {
+    const page = visit.normalizedPagePath || visit.page_path || 'Unknown';
+    return String(page).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') === 'media_partnership'
+      ? 'Media Partnership'
+      : page;
+  });
   const categoryCounts = [
     { label: 'Article', count: humanVisits.filter((visit) => visit.category === 'article').length },
     { label: 'Gallery', count: humanVisits.filter((visit) => visit.category === 'gallery').length },
@@ -1275,7 +1284,7 @@ export const createDashboardReportPdf = ({
   const colWidth = (CONTENT_WIDTH - gap) / 2;
   let leftY = addRankList('Top countries', countryCounts, MARGIN, y, colWidth, { limit: 8, color: COLORS.orange, note: 'Human-classified visits only' });
   leftY = addRankList('Top cities', cityCounts, MARGIN, leftY + 5, colWidth, { limit: 8, color: COLORS.amber, note: 'Human-classified visits only; country shown with city' });
-  let rightY = addRankList('Human-only traffic sources', reportSourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray], note: 'Human-classified visits only; QR campaigns included. Media Partnership includes tagged referrals and /media openings (purple).' });
+  let rightY = addRankList('Human-only traffic sources', reportSourceCounts, MARGIN + colWidth + gap, y, colWidth, { limit: 7, color: [COLORS.blue, COLORS.teal, COLORS.purple, COLORS.cyan, COLORS.green, COLORS.amber, COLORS.gray], note: 'Human only; includes QR. Media Partnership combines tagged referrals, /media, and saved labels (purple).' });
   rightY = addRankList('Devices', deviceCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.teal, COLORS.blue, COLORS.purple, COLORS.orange, COLORS.gray] });
   rightY = addRankList('Operating systems', osCounts, MARGIN + colWidth + gap, rightY + 5, colWidth, { limit: 5, color: [COLORS.purple, COLORS.blue, COLORS.green, COLORS.orange, COLORS.gray] });
   const profileBottom = Math.max(leftY, rightY);

@@ -680,6 +680,9 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const utmMedium = String(v.utm_medium || v.medium || queryUtmMedium || '').trim().toLowerCase();
   const normalizedUtmMedium = utmMedium.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
   const isQrUtmSource = /(?:^|_)(?:qr|qrcode)(?:_|$)/.test(normalizedUtmSource);
+  const hasMediaPartnershipLabel = [v.source, v.page_path, v.landing_url, v.landing_page].some((value) =>
+    String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') === 'media_partnership'
+  );
   const isMediaLandingPage = landingPath === '/media' || [v.page_path, v.landing_url, v.landing_page].some((candidate) => {
     if (!candidate) return false;
     try {
@@ -690,7 +693,7 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   });
   const isMediaPartnership = (
     normalizedUtmSource === 'media_partnership' && normalizedUtmMedium === 'partner_referral'
-  ) || isMediaLandingPage;
+  ) || isMediaLandingPage || hasMediaPartnershipLabel;
   const subscriberToken = v.subscriber_email || v.sub_id || '';
   const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   const pinterestBotSignature = lowerUA.includes('pinterestbot');
@@ -1720,6 +1723,10 @@ const loadGoogleMapsApi = (apiKey) => {
 const formatPageName = (path) => {
   if (!path || path === '/') return 'Main Page';
 
+  if (String(path).trim().toLowerCase().replace(/[^a-z0-9]+/g, '') === 'mediapartnership') {
+    return 'Media Partnership';
+  }
+
   if (String(path).toLowerCase().replace(/[^a-z0-9]+/g, '') === 'planfunction') {
     return 'Route Planner';
   }
@@ -1763,6 +1770,7 @@ const GREEN_VISIT_HISTORY_ENTRIES = new Set([
   'patreon'
 ]);
 const PURPLE_VISIT_HISTORY_ENTRIES = new Set([
+  'mediapartnership',
   'about',
   'privacyandpolicy',
   'privacypolicy',
