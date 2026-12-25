@@ -1704,10 +1704,6 @@ const loadGoogleMapsApi = (apiKey) => {
 const formatPageName = (path) => {
   if (!path || path === '/') return 'Main Page';
 
-  if (String(path).trim().toLowerCase().replace(/[^a-z0-9]+/g, '') === 'mediapartnership') {
-    return 'Media Partnership';
-  }
-
   if (String(path).toLowerCase().replace(/[^a-z0-9]+/g, '') === 'planfunction') {
     return 'Route Planner';
   }
@@ -1748,10 +1744,10 @@ const GREEN_VISIT_HISTORY_ENTRIES = new Set([
   'planfunction',
   'routeplanner',
   'bucketlist',
-  'patreon'
+  'patreon',
+  'mediapartnership'
 ]);
 const PURPLE_VISIT_HISTORY_ENTRIES = new Set([
-  'mediapartnership',
   'about',
   'privacyandpolicy',
   'privacypolicy',
