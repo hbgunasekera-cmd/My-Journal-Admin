@@ -2383,6 +2383,7 @@ function App() {
   const [dashboardReportYear, setDashboardReportYear] = useState(() => String(new Date().getFullYear()));
   const [dashboardReportGenerating, setDashboardReportGenerating] = useState(false);
   const [photographyPartnershipGenerating, setPhotographyPartnershipGenerating] = useState(false);
+  const [photographyPartnershipProgress, setPhotographyPartnershipProgress] = useState({ completed: 0, total: 0, phase: '' });
   const [photographyPartnershipNotice, setPhotographyPartnershipNotice] = useState('');
   const photographyPartnershipFileInputRef = useRef(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -3593,10 +3594,12 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
 
     setPhotographyPartnershipGenerating(true);
+    setPhotographyPartnershipProgress({ completed: 0, total: requestedLocations.length, phase: 'Loading location covers' });
     setPhotographyPartnershipNotice(`Preparing ${requestedLocations.length} completed location${requestedLocations.length === 1 ? '' : 's'}...`);
     try {
       const preparedLocations = new Array(requestedLocations.length);
       let nextIndex = 0;
+      let completedCount = 0;
       const workerCount = Math.min(2, requestedLocations.length);
       await Promise.all(Array.from({ length: workerCount }, async () => {
         while (nextIndex < requestedLocations.length) {
@@ -3605,9 +3608,16 @@ const REFRESH_INTERVAL_SECONDS = 600;
           const location = requestedLocations[index];
           const coverJpeg = await fetchPartnershipCoverJpeg(location);
           preparedLocations[index] = { ...location, coverJpeg };
+          completedCount += 1;
+          setPhotographyPartnershipProgress({
+            completed: completedCount,
+            total: requestedLocations.length,
+            phase: 'Loading location covers'
+          });
         }
       }));
 
+      setPhotographyPartnershipProgress({ completed: requestedLocations.length, total: requestedLocations.length, phase: 'Building PDF' });
       const pdf = createPhotographyPartnershipPdf({ locations: preparedLocations, includePhotoUrls });
       const objectUrl = URL.createObjectURL(pdf);
       const link = document.createElement('a');
@@ -13323,6 +13333,38 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   <Icon name="upload" className="h-4 w-4" /> Upload location list (.txt)
                 </button>
               </div>
+
+              {photographyPartnershipGenerating && photographyPartnershipProgress.total > 0 && (
+                <div className="mt-4 rounded-2xl border border-emerald-300/15 bg-white/5 px-4 py-3" aria-live="polite">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                    <p className="font-bold text-slate-100">
+                      {photographyPartnershipProgress.phase === 'Building PDF'
+                        ? `Building PDF for ${photographyPartnershipProgress.total} locations…`
+                        : `Preparing locations: ${photographyPartnershipProgress.completed} of ${photographyPartnershipProgress.total}`}
+                    </p>
+                    <p className="font-black text-emerald-200">
+                      {photographyPartnershipProgress.phase === 'Building PDF'
+                        ? 'Almost done'
+                        : `${Math.round((photographyPartnershipProgress.completed / photographyPartnershipProgress.total) * 100)}%`}
+                    </p>
+                  </div>
+                  <div
+                    className="mt-2 h-2 overflow-hidden rounded-full bg-slate-700/80"
+                    role="progressbar"
+                    aria-label="Photography partnership PDF generation progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={photographyPartnershipProgress.phase === 'Building PDF'
+                      ? 99
+                      : Math.round((photographyPartnershipProgress.completed / photographyPartnershipProgress.total) * 100)}
+                  >
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-500 via-cyan-400 to-emerald-300 transition-all duration-300"
+                      style={{ width: `${photographyPartnershipProgress.phase === 'Building PDF' ? 99 : Math.round((photographyPartnershipProgress.completed / photographyPartnershipProgress.total) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <p className="mt-3 max-w-4xl text-[9px] leading-relaxed text-slate-400">
                 The text file should contain one location name or slug per line. The all-locations PDF includes each tagged gallery link only; selected-location PDFs also list each individual photo URL. The links use <code className="text-emerald-200">utm_source=media-partnership&amp;utm_medium=partner-referral</code>.

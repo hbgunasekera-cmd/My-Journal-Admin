@@ -27,6 +27,33 @@ const hexRgb = (hex) => {
   const value = hex.replace('#', '');
   return [0, 2, 4].map((index) => (parseInt(value.slice(index, index + 2), 16) / 255).toFixed(3));
 };
+const gradientColorAt = (x, y) => {
+  const base = [2, 7, 22];
+  const tealDistance = ((x - 0.88) / 0.54) ** 2 + ((y - 0.13) / 0.62) ** 2;
+  const blueDistance = ((x - 0.28) / 0.58) ** 2 + ((y - 0.9) / 0.68) ** 2;
+  const tealWeight = 0.68 * Math.exp(-tealDistance * 1.05);
+  const blueWeight = 0.58 * Math.exp(-blueDistance * 1.05);
+  const targetTeal = [0, 61, 54];
+  const targetBlue = [4, 62, 105];
+  const channels = base.map((channel, index) => Math.min(255, Math.round(
+    channel
+      + (targetTeal[index] - channel) * tealWeight
+      + (targetBlue[index] - channel) * blueWeight
+  )));
+  return `#${channels.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
+};
+const drawGradientRect = (commands, x, top, width, height, columns = 54, rows = 24) => {
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const cellX = x + (column * width) / columns;
+      const cellTop = top + (row * height) / rows;
+      const cellWidth = width / columns + 0.35;
+      const cellHeight = height / rows + 0.35;
+      const fill = hexRgb(gradientColorAt((column + 0.5) / columns, (row + 0.5) / rows));
+      commands.push(`${fill[0]} ${fill[1]} ${fill[2]} rg ${cellX.toFixed(2)} ${PAGE_HEIGHT - cellTop - cellHeight} ${cellWidth.toFixed(2)} ${cellHeight.toFixed(2)} re f`);
+    }
+  }
+};
 const bytesOf = (value) => value instanceof Uint8Array ? value : encoder.encode(value);
 const concatenate = (chunks) => {
   const length = chunks.reduce((total, chunk) => total + chunk.length, 0);
@@ -112,9 +139,7 @@ const drawHeroPage = (commands, locations, generatedAt) => {
     commands.push(`${r} ${g} ${b} RG 0.7 w ${x1} ${PAGE_HEIGHT - top} m ${x2} ${PAGE_HEIGHT - top} l S`);
   };
 
-  rect(0, 0, PAGE_WIDTH, 320, COLORS.navy);
-  rect(398, 0, 197, 160, '#082b33');
-  rect(0, 226, 300, 94, '#08203a');
+  drawGradientRect(commands, 0, 0, PAGE_WIDTH, 320, 54, 30);
   rect(36, 45, 260, 24, '#141c2f');
   text(49, 52, 'MEDIA & PHOTOGRAPHY PARTNERSHIPS', 7.2, '#84e9cb', 'F2');
   text(36, 96, 'Authentic Photography.', 29, COLORS.white, 'F2');
@@ -167,8 +192,7 @@ const drawCatalogPage = (commands, locations, pageNumber, pageCount, firstLocati
     return lines.length;
   };
 
-  rect(0, 0, PAGE_WIDTH, 104, COLORS.navy);
-  rect(430, 0, 165, 104, '#082b33');
+  drawGradientRect(commands, 0, 0, PAGE_WIDTH, 104, 54, 12);
   text(MARGIN, 24, 'MY JOURNAL  /  PARTNER PHOTO GALLERIES', 7.5, '#84e9cb', 'F2');
   text(MARGIN, 44, 'Authentic Photography.', 19, COLORS.white, 'F2');
   text(MARGIN, 69, 'Personally Explored Destinations.', 13, '#dbe6f1', 'F1');
@@ -206,13 +230,11 @@ const drawCatalogPage = (commands, locations, pageNumber, pageCount, firstLocati
       rect(imageX, imageY, imageWidth, imageHeight, '#e2e8f0');
       text(imageX + 31, imageY + 73, 'COVER PHOTO', 8, '#8290a2', 'F2');
     }
-    text(MARGIN + 13, top + 178, 'LOCATION COVER', 7, '#64748b', 'F2');
-
     const textX = MARGIN + 187;
     const textWidth = CONTENT_WIDTH - 208;
     wrapped(location.place_name, textX, top + 17, textWidth, 14, '#11243b', 17, 2, 'F2');
-    text(textX, top + 53, `CATEGORY  ${ascii(location.category || 'Uncategorized').toUpperCase()}`, 7.2, '#128f78', 'F2');
-    text(textX, top + 72, `GALLERY PHOTOS  ${Number(location.photoCount || 0).toLocaleString('en-US')}`, 8, '#334155', 'F2');
+    text(textX, top + 53, `CATEGORY: ${ascii(location.category || 'Uncategorized').toUpperCase()}`, 7.2, '#128f78', 'F2');
+    text(textX, top + 72, `GALLERY PHOTOS: ${Number(location.photoCount || 0).toLocaleString('en-US')}`, 8, '#334155', 'F2');
     line(textX, top + 94, PAGE_WIDTH - MARGIN - 14, top + 94, '#dce5ee');
     text(textX, top + 105, 'PARTNER GALLERY LINK', 7, '#64748b', 'F2');
     const urlLines = wrapped(location.galleryUrl, textX, top + 121, textWidth, 7.1, '#1468b2', 10, 4);
@@ -243,8 +265,7 @@ const drawLocationHeader = (commands, location, pageNumber, pageCount, continuat
     return lines.length;
   };
 
-  rect(0, 0, PAGE_WIDTH, 104, COLORS.navy);
-  rect(430, 0, 165, 104, '#082b33');
+  drawGradientRect(commands, 0, 0, PAGE_WIDTH, 104, 54, 12);
   text(MARGIN, 23, 'MY JOURNAL  /  PARTNER PHOTO GALLERIES', 7.5, '#84e9cb', 'F2');
   wrapped(location.place_name, MARGIN, 44, 382, 19, COLORS.white, 23, 2, 'F2');
   text(MARGIN, 82, continuation ? 'INDIVIDUAL PHOTO LINKS  /  CONTINUED' : 'PARTNER GALLERY DETAILS', 7, '#c7d4e3', 'F2');
@@ -304,8 +325,8 @@ const drawLocationDetailsPage = (location, pageNumber, pageCount, photoRows, ima
     const textX = MARGIN + 193;
     const textWidth = CONTENT_WIDTH - 209;
     wrapped(location.place_name, textX, cardTop + 11, textWidth, 13.5, '#11243b', 17, 2, 'F2');
-    text(textX, cardTop + 47, `CATEGORY  ${ascii(location.category || 'Uncategorized').toUpperCase()}`, 7.2, '#128f78', 'F2');
-    text(textX, cardTop + 65, `GALLERY PHOTOS  ${Number(location.photoCount || 0).toLocaleString('en-US')}`, 8, '#334155', 'F2');
+    text(textX, cardTop + 47, `CATEGORY: ${ascii(location.category || 'Uncategorized').toUpperCase()}`, 7.2, '#128f78', 'F2');
+    text(textX, cardTop + 65, `GALLERY PHOTOS: ${Number(location.photoCount || 0).toLocaleString('en-US')}`, 8, '#334155', 'F2');
     text(textX, cardTop + 86, 'PARTNER GALLERY LINK', 7, '#64748b', 'F2');
     const urlTop = cardTop + 101;
     const urlLines = wrapped(location.galleryUrl, textX, urlTop, textWidth, 6.6, '#1468b2', 8.5, 2);
