@@ -2250,6 +2250,10 @@ function App() {
   const [sharesData, setSharesData] = useState([]);
   const [videoLikesData, setVideoLikesData] = useState([]);
   const [videoSharesData, setVideoSharesData] = useState([]);
+  const [mediaPartnerRequests, setMediaPartnerRequests] = useState([]);
+  const [mediaPartnerRequestsLoading, setMediaPartnerRequestsLoading] = useState(false);
+  const [mediaPartnerRequestsError, setMediaPartnerRequestsError] = useState('');
+  const [mediaPartnerRequestBusyId, setMediaPartnerRequestBusyId] = useState(null);
   const [seasonGuideProgress, setSeasonGuideProgress] = useState({ completed: 0, failed: 0, processed: 0, total: 0, running: false });
   const [seasonGuideRetryToken, setSeasonGuideRetryToken] = useState(0);
   const [subscribersData, setSubscribersData] = useState([]);
@@ -6128,6 +6132,33 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   }, [fetchAllRecords]);
 
+  const loadPendingMediaPartnerRequests = React.useCallback(async () => {
+    setMediaPartnerRequestsLoading(true);
+    setMediaPartnerRequestsError('');
+    try {
+      const response = await fetch('/api/media-partner-requests', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Request list returned HTTP ${response.status}.`);
+      const requests = Array.isArray(payload.requests) ? payload.requests : [];
+      setMediaPartnerRequests(requests.filter((request) => request?.status === false));
+      return requests;
+    } catch (error) {
+      setMediaPartnerRequestsError(error.message || 'Could not load photography access requests.');
+      logClientError(error, {
+        errorType: 'Photography access requests',
+        source: '/api/media-partner-requests',
+        context: { task: 'media-partnership-requests', action: 'load-pending' }
+      });
+      return null;
+    } finally {
+      setMediaPartnerRequestsLoading(false);
+    }
+  }, []);
+
   /**
    * Synchronizes all application data from Supabase.
    * Uses the pagination helper for the large 'travel_bucket_list' table 
@@ -6180,6 +6211,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
       setSharesData(sh || []);
       setVideoLikesData(videoLikes || []);
       setVideoSharesData(videoShares || []);
+      await loadPendingMediaPartnerRequests();
 
     } catch (error) {
       console.error("Data sync error:", error);
@@ -6187,7 +6219,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     } finally {
       refreshAllDataInProgressRef.current = false;
     }
-  }, [fetchAllRecords, fetchDashboardPageVisits, triggerToast]);
+  }, [fetchAllRecords, fetchDashboardPageVisits, loadPendingMediaPartnerRequests, triggerToast]);
 
   const loadSavedReferenceArticles = React.useCallback(async () => {
     setReferenceArticlesLoading(true);
@@ -6362,13 +6394,14 @@ const REFRESH_INTERVAL_SECONDS = 600;
       setSharesData(shares);
       setVideoLikesData(videoLikes);
       setVideoSharesData(videoShares);
+      await loadPendingMediaPartnerRequests();
     } catch (error) {
       console.error('Dashboard data refresh error:', error);
       triggerToast('Failed to refresh Dashboard data.');
     } finally {
       refreshDashboardDataInProgressRef.current = false;
     }
-  }, [fetchAllRecords, fetchDashboardPageVisits, triggerToast]);
+  }, [fetchAllRecords, fetchDashboardPageVisits, loadPendingMediaPartnerRequests, triggerToast]);
 
   // --- HEADER: ADD LOCATION FUNCTIONS ---
 
@@ -10142,6 +10175,86 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
   };
 
 
+  const approveMediaPartnerRequest = async (request) => {
+    const requestId = String(request?.id || '');
+    if (!requestId || mediaPartnerRequestBusyId) return;
+    const requestedNames = Array.isArray(request?.requested_locations)
+      ? request.requested_locations.map((name) => String(name || '').trim()).filter(Boolean)
+      : [];
+    const allLocations = String(request?.request_scope || '').toLowerCase() === 'all'
+      || requestedNames.some((name) => generateCleanSlug(name) === 'all-published-locations');
+    if (!allLocations && requestedNames.length === 0) {
+      triggerToast('This selected-location request has no location names to download.');
+      return;
+    }
+    setMediaPartnerRequestBusyId(requestId);
+    try {
+      const response = await fetch('/api/media-partner-requests', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: requestId, action: 'approve' })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Approval returned HTTP ${response.status}.`);
+
+      if (!allLocations) {
+        const listBlob = new Blob([requestedNames.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+        const objectUrl = URL.createObjectURL(listBlob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = `my-journal-selected-locations-${generateCleanSlug(request.organisation) || 'partner'}.txt`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+      }
+      setMediaPartnerRequests((current) => current.filter((item) => String(item.id) !== requestId));
+      triggerToast(allLocations
+        ? 'Approved the request for all published locations.'
+        : 'Approved the request and downloaded its location list.');
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Photography access request approval',
+        source: '/api/media-partner-requests',
+        context: {
+          task: 'media-partnership-requests',
+          action: 'approve-and-download-location-list',
+          request_id: requestId,
+          organisation: request?.organisation || '',
+          request_scope: request?.request_scope || ''
+        }
+      });
+      triggerToast(error.message || 'Could not approve this photography request.');
+    } finally {
+      setMediaPartnerRequestBusyId(null);
+    }
+  };
+
+  const openMediaPartnerEmail = (request) => {
+    const recipient = String(request?.contact_email || '').trim();
+    if (!recipient) {
+      triggerToast('This request does not include a contact email address.');
+      return;
+    }
+    const names = Array.isArray(request?.requested_locations)
+      ? request.requested_locations.map((name) => String(name || '').trim()).filter(Boolean)
+      : [];
+    const allLocations = String(request?.request_scope || '').toLowerCase() === 'all'
+      || names.some((name) => generateCleanSlug(name) === 'all-published-locations');
+    const scopeText = allLocations ? 'All Published Locations' : names.join('\n');
+    const params = new URLSearchParams({
+      view: 'cm',
+      fs: '1',
+      authuser: 'my.journal.view@gmail.com',
+      to: recipient,
+      su: 'My Journal photography access request',
+      body: `Hello ${request.organisation || 'there'},\n\nThank you for your My Journal photography access request. The request covers:\n\n${scopeText}\n\nPlease find the partner gallery PDF attached. If you have any questions, reply to this email.\n\nRegards,\nMy Journal Partnerships`
+    });
+    window.open(`https://mail.google.com/mail/?${params.toString()}`, '_blank', 'noopener,noreferrer');
+  };
+
+
   // Handles Approve/Reject for Suggestion Approvals
   const handleSuggestionAction = async (suggestionId, action) => {
     try {
@@ -10212,16 +10325,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     const userInp = document.getElementById('loginUser').value.trim();
     const passInp = document.getElementById('loginPass').value.trim();
 
-    // Reference the security library
-    const bcryptLib = window.bcrypt || (window.dcodeIO && window.dcodeIO.bcrypt);
-
     if (!userInp || !passInp) {
       setLoginError("Credentials required");
-      return;
-    }
-
-    if (!bcryptLib) {
-      setLoginError("Security library error");
       return;
     }
 
@@ -10229,33 +10334,20 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     setLoginError("");
 
     try {
-      // Query the 'credentials' table using 'user_id'
-      const { data, error } = await supabaseClient
-        .from('credentials')
-        .select('password, role')
-        .eq('user_id', userInp)
-        .single();
-
-      if (error || !data) {
-        setLoginError("Access Denied: Invalid User");
+      const response = await fetch('/api/admin-session', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: userInp, password: passInp })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setLoginError(payload.error || 'Access denied: invalid credentials.');
         return;
       }
-
-      // Compare the raw input against the $2a$12... hash
-      const isValid = bcryptLib.compareSync(passInp, data.password);
-
-      if (isValid) {
-        // Update React state only (No localStorage)
-        setIsLoggedIn(true);
-
-        // If you need the role for UI logic, set it in a React state instead
-        // setRole(data.role); 
-      } else {
-        setLoginError("Access Denied: Invalid Token");
-      }
+      setIsLoggedIn(true);
     } catch (err) {
-
-      setLoginError("Secure connection failed");
+      setLoginError(err?.message || 'Secure connection failed');
     } finally {
       setLoginLoading(false);
     }
@@ -12037,6 +12129,22 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                   <div className={SUMMARY_DIVIDER_CLASS} />
 
+                  {/* Pending Photography Access Requests */}
+                  <div className="flex items-center gap-1.5 cursor-help group" title="Pending photography access requests">
+                    <div className="relative">
+                      <Icon name="camera" className="w-4 h-4 text-emerald-300 group-hover:scale-110 transition-transform" />
+                      {mediaPartnerRequests.length > 0 && (
+                        <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-black text-white">{mediaPartnerRequests.length}</span>
+                  </div>
+
+                  <div className={SUMMARY_DIVIDER_CLASS} />
+
                   {/* Pending Suggestions */}
                   <div className="flex items-center gap-1.5 cursor-help group" title="Pending Suggestions">
                     <div className="relative">
@@ -13004,6 +13112,88 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                     )}
                   </div>
                 </div>
+
+                {/* PHOTOGRAPHY ACCESS REQUESTS */}
+                <section className="bg-white rounded-[2.5rem] p-8 border border-emerald-100 shadow-sm flex flex-col min-h-[360px] lg:col-span-2" aria-labelledby="media-partner-requests-title">
+                  <div className="flex flex-wrap justify-between items-center gap-3 mb-5">
+                    <h2 id="media-partner-requests-title" className="text-[10px] font-black uppercase text-emerald-700 flex items-center gap-2 tracking-widest">
+                      <Icon name="camera" className="w-4 h-4" /> Photography Access Requests
+                    </h2>
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-1 bg-emerald-50 text-emerald-700 rounded-full text-[9px] font-black uppercase tracking-tighter">
+                        {mediaPartnerRequests.length} Pending
+                      </span>
+                      <button type="button" onClick={() => void loadPendingMediaPartnerRequests()} disabled={mediaPartnerRequestsLoading} title="Refresh photography access requests" className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 text-slate-500 transition hover:bg-slate-50 disabled:opacity-50">
+                        <Icon name="refresh-cw" className={`h-3.5 w-3.5 ${mediaPartnerRequestsLoading ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="mb-4 text-[10px] leading-relaxed text-slate-500">Use Email to open a Gmail compose tab addressed to the requester, manually attach the matching PDF generated in Automation, and send it. Then click Approve. Selected-location approvals also download the requested location names as a .txt file.</p>
+                  {mediaPartnerRequestsError && (
+                    <div role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[10px] font-semibold text-rose-700">
+                      {mediaPartnerRequestsError}
+                    </div>
+                  )}
+                  <div className="space-y-3 overflow-y-auto custom-scrollbar flex-1 pr-2 max-h-[620px]">
+                    {mediaPartnerRequests.map((request) => {
+                      const requestNames = Array.isArray(request.requested_locations) ? request.requested_locations : [];
+                      const allLocations = String(request.request_scope || '').toLowerCase() === 'all'
+                        || requestNames.some((name) => generateCleanSlug(name) === 'all-published-locations');
+                      const busy = mediaPartnerRequestBusyId === String(request.id);
+                      return (
+                        <article key={request.id} className="rounded-2xl border border-emerald-100 bg-emerald-50/30 p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <h3 className="text-[11px] font-black uppercase tracking-wide text-slate-900">{request.organisation}</h3>
+                                <span className="text-[9px] font-semibold text-slate-400">{request.created_at ? new Date(request.created_at).toLocaleString() : ''}</span>
+                              </div>
+                              <a href={`mailto:${request.contact_email}`} className="mt-1 block text-[10px] font-semibold text-emerald-700 hover:underline">{request.contact_email}</a>
+                              {request.publication_url && (
+                                <a href={request.publication_url} target="_blank" rel="noreferrer" className="mt-1 block break-all text-[9px] text-sky-700 hover:underline">{request.publication_url}</a>
+                              )}
+                              <p className="mt-2 text-[9px] leading-relaxed text-slate-600"><span className="font-black uppercase text-slate-500">Scope:</span> {allLocations ? 'All Published Locations' : `${requestNames.length} selected location${requestNames.length === 1 ? '' : 's'}`}</p>
+                              {!allLocations && requestNames.length > 0 && (
+                                <p className="mt-1 text-[9px] leading-relaxed text-slate-500">{requestNames.slice(0, 8).join(' · ')}{requestNames.length > 8 ? ` · +${requestNames.length - 8} more` : ''}</p>
+                              )}
+                              <p className="mt-2 text-[9px] leading-relaxed text-slate-600"><span className="font-black uppercase text-slate-500">Intended use:</span> {request.intended_use}</p>
+                              {request.additional_message && <p className="mt-1 text-[9px] leading-relaxed text-slate-500">{request.additional_message}</p>}
+                            </div>
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openMediaPartnerEmail(request)}
+                                className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3.5 py-2.5 text-[9px] font-black uppercase tracking-wide text-sky-800 transition hover:bg-sky-50"
+                              >
+                                <Icon name="mail" className="h-3.5 w-3.5" /> Email
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void approveMediaPartnerRequest(request)}
+                                disabled={Boolean(mediaPartnerRequestBusyId)}
+                                className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-[9px] font-black uppercase tracking-wide text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <Icon name={busy ? 'refresh-cw' : 'check-circle'} className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                                {busy ? 'Approving…' : 'Approve'}
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                    {!mediaPartnerRequestsLoading && mediaPartnerRequests.length === 0 && (
+                      <div className="flex min-h-40 flex-col items-center justify-center text-slate-300">
+                        <Icon name={mediaPartnerRequestsError ? 'alert-circle' : 'check-circle'} className="mb-2 h-9 w-9" />
+                        <p className="text-[10px] font-black uppercase tracking-widest">{mediaPartnerRequestsError ? 'Requests unavailable' : 'No pending photography requests'}</p>
+                      </div>
+                    )}
+                    {mediaPartnerRequestsLoading && mediaPartnerRequests.length === 0 && (
+                      <div className="flex min-h-40 items-center justify-center gap-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                        <Icon name="refresh-cw" className="h-4 w-4 animate-spin" /> Loading requests…
+                      </div>
+                    )}
+                  </div>
+                </section>
 
               </div>
             </div>

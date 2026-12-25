@@ -8,6 +8,9 @@
     },
     "api/cron-traffic-asn.js": {
       "maxDuration": 60
+    },
+    "api/media-partner-requests.js": {
+      "maxDuration": 60
     }
   },
   "rewrites": [

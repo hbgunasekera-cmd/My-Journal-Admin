@@ -19,6 +19,8 @@ Keep `ARTICLE_KEY` server-side. The local Vite API handler and deployed `/api/ge
 
 Other API integrations are configured with the server-side environment variables read by files under `api/`.
 
+The Dashboard photography-request queue and approvals use the server-side Supabase key above and an Admin session cookie. Set a random, private `ADMIN_SESSION_SECRET` in `.env.local` and in the Admin app's Vercel environments. Keep it server-only and do not reuse a published value. The Email button opens a Gmail compose tab for `my.journal.view@gmail.com`; manually attach the PDF generated in Automation, send it, then approve the request in the Dashboard.
+
 Dashboard ASN review works without a provider token through IPinfo's public lookup (shared limit: 1,000 requests per day; owner/ASN only). This project's Vercel environments now have `IPINFO_TOKEN` configured for the higher-volume lookup. Add the same server-side variable to `.env.local` for local development; never expose it through a `VITE_` variable.
 
 ## Error logging
