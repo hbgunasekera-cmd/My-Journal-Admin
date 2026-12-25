@@ -656,17 +656,41 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   const rawUA = typeof v.user_agent === 'string' ? v.user_agent : '';
   const lowerUA = rawUA.toLowerCase();
   const referrer = String(v.referrer || '').toLowerCase();
-  const rawPath = String(v.page_path || 'Unknown').toLowerCase();
+  const rawPath = String(v.page_path || v.landing_url || v.landing_page || 'Unknown').toLowerCase();
   let queryUtmSource = '';
+  let queryUtmMedium = '';
+  let landingPath = rawPath.split(/[?#]/)[0];
   try {
-    const queryString = rawPath.includes('?') ? rawPath.split('?').slice(1).join('?').split('#')[0] : '';
-    queryUtmSource = new URLSearchParams(queryString).get('utm_source') || '';
+    const primaryLanding = new URL(String(v.page_path || v.landing_url || v.landing_page || ''), 'https://www.myjournalview.com');
+    landingPath = primaryLanding.pathname.toLowerCase().replace(/\/+$/, '') || '/';
   } catch {
-    // Keep attribution available from the stored utm_source/source columns.
+    // Keep the path-only fallback for malformed stored URLs.
   }
+  [v.page_path, v.landing_url, v.landing_page].filter(Boolean).forEach((candidate) => {
+    try {
+      const landing = new URL(String(candidate), 'https://www.myjournalview.com');
+      queryUtmSource ||= landing.searchParams.get('utm_source') || '';
+      queryUtmMedium ||= landing.searchParams.get('utm_medium') || '';
+    } catch {
+      // Continue checking the other saved URL/path fields for UTM values.
+    }
+  });
   const utmSource = String(v.utm_source || queryUtmSource || v.source || '').trim().toLowerCase();
-  const normalizedUtmSource = utmSource.replace(/[\s-]+/g, '_');
-  const utmMedium = String(v.utm_medium || v.medium || '').toLowerCase();
+  const normalizedUtmSource = utmSource.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const utmMedium = String(v.utm_medium || v.medium || queryUtmMedium || '').trim().toLowerCase();
+  const normalizedUtmMedium = utmMedium.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const isQrUtmSource = /(?:^|_)(?:qr|qrcode)(?:_|$)/.test(normalizedUtmSource);
+  const isMediaLandingPage = landingPath === '/media' || [v.page_path, v.landing_url, v.landing_page].some((candidate) => {
+    if (!candidate) return false;
+    try {
+      return new URL(String(candidate), 'https://www.myjournalview.com').pathname.toLowerCase().replace(/\/+$/, '') === '/media';
+    } catch {
+      return false;
+    }
+  });
+  const isMediaPartnership = (
+    normalizedUtmSource === 'media_partnership' && normalizedUtmMedium === 'partner_referral'
+  ) || isMediaLandingPage;
   const subscriberToken = v.subscriber_email || v.sub_id || '';
   const recognizedBrowser = TRAFFIC_BROWSER_UA_PATTERN.test(rawUA);
   const pinterestBotSignature = lowerUA.includes('pinterestbot');
@@ -730,6 +754,8 @@ const parseUATrafficSource = (v = {}, behaviorSignals = {}) => {
   let source;
   if (normalizedUtmSource === 'scan_qr_random') {
     source = 'QR Scan - Random';
+  } else if (isMediaPartnership && !isQrUtmSource) {
+    source = 'Media Partnership';
   } else if (isBot) {
     source = detectedBotSource || (verifiedPinterestCrawler
       ? 'Pinterest Bot'
@@ -1770,8 +1796,10 @@ const MetricColumn = ({ title, data, highlightValue }) => {
         {title}
       </p>
       <div ref={listRef} className="space-y-2 max-h-48 overflow-y-auto no-scrollbar">
-        {(data || [])
-          .filter(([, count]) => count > 0)
+        {((data || []).filter(([, count]) => count > 0)
+          .sort((left, right) => title === 'Source'
+            ? Number(String(right[0]).trim().toLowerCase() === 'media partnership') - Number(String(left[0]).trim().toLowerCase() === 'media partnership')
+            : 0))
           .map(([name, count]) => {
             const isLatest = highlightValue && name === highlightValue;
             const visitHistoryKey = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -1779,18 +1807,19 @@ const MetricColumn = ({ title, data, highlightValue }) => {
               && GREEN_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
             const isPurpleVisitHistoryEntry = title === 'Visit History'
               && PURPLE_VISIT_HISTORY_ENTRIES.has(visitHistoryKey);
+            const isPartnershipSource = title === 'Source'
+              && String(name || '').trim().toLowerCase() === 'media partnership';
 
             return (
               <div
                 key={name}
                 ref={isLatest ? highlightedRowRef : null}
-                className="flex justify-between text-[10px] font-bold group"
+                className={`flex justify-between text-[10px] font-bold group ${isPartnershipSource ? 'rounded-md border-l-2 border-violet-400 bg-violet-500/10 px-2 py-1' : ''}`}
               >
-                <span className={`truncate pr-2 transition-colors ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'
-                  }`}>
+                <span className={`truncate pr-2 transition-colors ${isPartnershipSource ? 'text-violet-300' : isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-slate-400 group-hover:text-white'}`}>
                   {formatPageName(name)}
                 </span>
-                <span className={`font-black ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isLatest ? 'text-orange-500' : 'text-white'}`}>
+                <span className={`font-black ${isGreenVisitHistoryEntry ? 'text-emerald-400' : isPurpleVisitHistoryEntry ? 'text-violet-400' : isPartnershipSource ? 'text-violet-300' : isLatest ? 'text-orange-500' : 'text-white'}`}>
                   {count}
                 </span>
               </div>
