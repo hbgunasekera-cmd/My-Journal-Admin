@@ -2251,6 +2251,7 @@ function App() {
   const [videoLikesData, setVideoLikesData] = useState([]);
   const [videoSharesData, setVideoSharesData] = useState([]);
   const [mediaPartnerRequests, setMediaPartnerRequests] = useState([]);
+  const [approvedMediaPartnerRequests, setApprovedMediaPartnerRequests] = useState([]);
   const [mediaPartnerRequestsLoading, setMediaPartnerRequestsLoading] = useState(false);
   const [mediaPartnerRequestsError, setMediaPartnerRequestsError] = useState('');
   const [mediaPartnerRequestBusyId, setMediaPartnerRequestBusyId] = useState(null);
@@ -3602,7 +3603,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     if (!Array.isArray(requestedLocations) || requestedLocations.length === 0) {
       setPhotographyPartnershipNotice('No completed locations matched the requested list.');
       triggerToast('No completed locations were available for this partnership PDF.');
-      return;
+      return false;
     }
 
     setPhotographyPartnershipGenerating(true);
@@ -3648,10 +3649,12 @@ const REFRESH_INTERVAL_SECONDS = 600;
       if (skipped) statusParts.push(`${skipped} uploaded name${skipped === 1 ? '' : 's'} did not match a completed location`);
       setPhotographyPartnershipNotice(statusParts.join(' '));
       triggerToast(`Photography partnership PDF downloaded for ${preparedLocations.length} location${preparedLocations.length === 1 ? '' : 's'}.`);
+      return true;
     } catch (error) {
       console.error('Photography partnership PDF generation failed:', error);
       setPhotographyPartnershipNotice('The PDF could not be created. Please retry.');
       triggerToast('Could not create the photography partnership PDF.');
+      return false;
     } finally {
       setPhotographyPartnershipGenerating(false);
     }
@@ -6144,7 +6147,9 @@ const REFRESH_INTERVAL_SECONDS = 600;
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Request list returned HTTP ${response.status}.`);
       const requests = Array.isArray(payload.requests) ? payload.requests : [];
+      const approvedPartners = Array.isArray(payload.approvedPartners) ? payload.approvedPartners : [];
       setMediaPartnerRequests(requests.filter((request) => request?.status === false));
+      setApprovedMediaPartnerRequests(approvedPartners.filter((request) => request?.status === true));
       return requests;
     } catch (error) {
       setMediaPartnerRequestsError(error.message || 'Could not load photography access requests.');
@@ -10183,12 +10188,42 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       : [];
     const allLocations = String(request?.request_scope || '').toLowerCase() === 'all'
       || requestedNames.some((name) => generateCleanSlug(name) === 'all-published-locations');
-    if (!allLocations && requestedNames.length === 0) {
-      triggerToast('This selected-location request has no location names to download.');
-      return;
+    const completedLocations = getPhotographyPartnershipLocations();
+    let selectedLocations = completedLocations;
+    let missingNames = [];
+    if (!allLocations) {
+      if (requestedNames.length === 0) {
+        triggerToast('This selected-location request has no location names to generate a PDF.');
+        return;
+      }
+      const byKey = new Map();
+      completedLocations.forEach((place) => {
+        [place.partnershipSlug, generateCleanSlug(place.place_name)].forEach((key) => {
+          if (key && !byKey.has(key)) byKey.set(key, place);
+        });
+      });
+      const matched = new Map();
+      requestedNames.forEach((name) => {
+        const place = byKey.get(generateCleanSlug(name));
+        if (!place) missingNames.push(name);
+        else matched.set(String(place.id || place.partnershipSlug), place);
+      });
+      selectedLocations = [...matched.values()];
+      if (missingNames.length) {
+        const details = `No completed location matched: ${missingNames.join(', ')}.`;
+        setPhotographyPartnershipNotice(details);
+        triggerToast(details);
+        return;
+      }
     }
     setMediaPartnerRequestBusyId(requestId);
     try {
+      const pdfDownloaded = await downloadPhotographyPartnershipPdf(selectedLocations, {
+        missingNames,
+        includePhotoUrls: !allLocations
+      });
+      if (!pdfDownloaded) return;
+
       const response = await fetch('/api/media-partner-requests', {
         method: 'POST',
         credentials: 'same-origin',
@@ -10197,29 +10232,19 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Approval returned HTTP ${response.status}.`);
-
-      if (!allLocations) {
-        const listBlob = new Blob([requestedNames.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
-        const objectUrl = URL.createObjectURL(listBlob);
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        link.download = `my-journal-selected-locations-${generateCleanSlug(request.organisation) || 'partner'}.txt`;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
-      }
       setMediaPartnerRequests((current) => current.filter((item) => String(item.id) !== requestId));
-      triggerToast(allLocations
-        ? 'Approved the request for all published locations.'
-        : 'Approved the request and downloaded its location list.');
+      setApprovedMediaPartnerRequests((current) => [
+        payload.request || { ...request, status: true, reviewed_at: new Date().toISOString(), reviewed_by: 'Admin' },
+        ...current.filter((item) => String(item.id) !== requestId)
+      ]);
+      triggerToast('Downloaded the partnership PDF and approved the request.');
     } catch (error) {
       logClientError(error, {
         errorType: 'Photography access request approval',
         source: '/api/media-partner-requests',
         context: {
           task: 'media-partnership-requests',
-          action: 'approve-and-download-location-list',
+          action: 'generate-pdf-and-approve',
           request_id: requestId,
           organisation: request?.organisation || '',
           request_scope: request?.request_scope || ''
@@ -10231,7 +10256,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     }
   };
 
-  const openMediaPartnerEmail = (request) => {
+  const openMediaPartnerEmail = (request, { approved = false } = {}) => {
     const recipient = String(request?.contact_email || '').trim();
     if (!recipient) {
       triggerToast('This request does not include a contact email address.');
@@ -10243,15 +10268,67 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     const allLocations = String(request?.request_scope || '').toLowerCase() === 'all'
       || names.some((name) => generateCleanSlug(name) === 'all-published-locations');
     const scopeText = allLocations ? 'All Published Locations' : names.join('\n');
+    const galleryLinks = allLocations
+      ? 'See the attached partner gallery PDF for the published destination gallery links.'
+      : names.map((name) => `• ${name}: ${generateGalleryLink(name)}?utm_source=media-partnership&utm_medium=partner-referral`).join('\n');
+    const subject = approved
+      ? `My Journal photography access approved — ${request.organisation || 'Partnership'}`
+      : `My Journal photography request — ${request.organisation || 'Partnership'}`;
+    const statusMessage = approved
+      ? 'Your photography access request has been approved for the website, purpose, and destination scope listed above. Please attach the matching PDF downloaded from the Dashboard approval action before sending this email.'
+      : 'Your request is being reviewed for the website, purpose, and destination scope listed above. Sending this email is not approval; written approval is required before publication.';
     const params = new URLSearchParams({
       view: 'cm',
       fs: '1',
       authuser: 'my.journal.view@gmail.com',
       to: recipient,
-      su: 'My Journal photography access request',
-      body: `Hello ${request.organisation || 'there'},\n\nThank you for your My Journal photography access request. The request covers:\n\n${scopeText}\n\nPlease find the partner gallery PDF attached. If you have any questions, reply to this email.\n\nRegards,\nMy Journal Partnerships`
+      su: subject,
+      body: `Hello ${request.organisation || request.publication_url || 'there'},\n\n${statusMessage}\n\nPhotography usage & attribution\n\nMy Journal is an independent travel journal, not a stock-photo platform. A public gallery is a preview and does not grant reuse permission. Copyright remains with its owner; only photographs My Journal owns are offered for approved use.\n\nApproved use must show “Photography by My Journal” and link to the relevant destination gallery. Permission is non-exclusive unless separately agreed. Use must stay within the approved scope: no resale, redistribution, sublicensing, stock-photo uploads, credit removal, or unrelated advertising. Cropping or resizing is acceptable only when credit remains visible and the photograph’s meaning is not distorted.\n\nRequest details\nOrganisation: ${request.organisation || 'Not provided'}\nWebsite: ${request.publication_url || 'Not provided'}\nIntended use: ${request.intended_use || 'Not provided'}\nDestinations: ${scopeText}\n\n${galleryLinks}\n\nRegards,\nMy Journal Partnerships\nmy.journal.view@gmail.com`
     });
     window.open(`https://mail.google.com/mail/?${params.toString()}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const rejectMediaPartnerRequest = async (request) => {
+    const requestId = String(request?.id || '');
+    if (!requestId || mediaPartnerRequestBusyId) return;
+    const composeTab = window.open('about:blank', '_blank');
+    if (!composeTab) {
+      triggerToast('Allow pop-ups for this site to open the rejection email before removing the request.');
+      return;
+    }
+    setMediaPartnerRequestBusyId(requestId);
+    try {
+      const response = await fetch('/api/media-partner-requests', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: requestId, action: 'reject' })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Rejection returned HTTP ${response.status}.`);
+
+      setMediaPartnerRequests((current) => current.filter((item) => String(item.id) !== requestId));
+      const params = new URLSearchParams({
+        view: 'cm',
+        fs: '1',
+        authuser: 'my.journal.view@gmail.com',
+        to: String(request.contact_email || '').trim(),
+        su: `My Journal photography request update — ${request.organisation || 'Partnership'}`,
+        body: `Hello ${request.organisation || request.publication_url || 'there'},\n\nThank you for your photography access request to My Journal. After reviewing the details provided, we are unable to approve this request at this time. No permission to publish or reuse My Journal photographs has been granted.\n\nIf your publication, intended use, or requested destinations change, you may submit a new request with those details for review.\n\nRegards,\nMy Journal Partnerships\nmy.journal.view@gmail.com`
+      });
+      composeTab.location.href = `https://mail.google.com/mail/?${params.toString()}`;
+      triggerToast('Request rejected and removed. Gmail opened with a rejection message.');
+    } catch (error) {
+      composeTab.close();
+      logClientError(error, {
+        errorType: 'Photography access request rejection',
+        source: '/api/media-partner-requests',
+        context: { task: 'media-partnership-requests', action: 'reject', request_id: requestId }
+      });
+      triggerToast(error.message || 'Could not reject this photography request.');
+    } finally {
+      setMediaPartnerRequestBusyId(null);
+    }
   };
 
 
@@ -13025,6 +13102,52 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                   </div>
                 </div>
 
+                {/* APPROVED PHOTOGRAPHY PARTNERS */}
+                <section className="bg-white rounded-[2.5rem] p-8 border border-emerald-100 shadow-sm flex flex-col h-[450px]" aria-labelledby="approved-partners-title">
+                  <div className="flex justify-between items-center mb-6">
+                    <h2 id="approved-partners-title" className="text-[10px] font-black uppercase text-emerald-700 flex items-center gap-2 tracking-widest">
+                      <Icon name="camera" className="w-4 h-4" /> Approved Photography Partners
+                    </h2>
+                    <span className="px-3 py-1 bg-emerald-50 text-emerald-700 rounded-full text-[9px] font-black uppercase tracking-tighter border border-emerald-100">
+                      {approvedMediaPartnerRequests.length} Approved
+                    </span>
+                  </div>
+                  <div className="space-y-3 overflow-y-auto custom-scrollbar flex-1 pr-2 min-h-0">
+                    {approvedMediaPartnerRequests.map((partner) => {
+                      const partnerNames = Array.isArray(partner.requested_locations) ? partner.requested_locations : [];
+                      const allLocations = String(partner.request_scope || '').toLowerCase() === 'all'
+                        || partnerNames.some((name) => generateCleanSlug(name) === 'all-published-locations');
+                      return (
+                        <article key={partner.id} className="rounded-2xl border border-emerald-100 bg-emerald-50/40 p-4">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <h3 className="truncate text-[11px] font-black uppercase tracking-wide text-slate-900">{partner.organisation}</h3>
+                              <a href={`mailto:${partner.contact_email}`} className="mt-1 block truncate text-[10px] font-semibold text-emerald-700 hover:underline">{partner.contact_email}</a>
+                              {partner.publication_url && <a href={partner.publication_url} target="_blank" rel="noreferrer" className="mt-1 block truncate text-[9px] text-sky-700 hover:underline">{partner.publication_url}</a>}
+                              <p className="mt-2 text-[9px] font-semibold text-slate-600">{allLocations ? 'All Published Locations' : `${partnerNames.length} approved location${partnerNames.length === 1 ? '' : 's'}`}</p>
+                              {partner.reviewed_at && <p className="mt-1 text-[8px] font-bold uppercase tracking-wide text-slate-400">Approved {new Date(partner.reviewed_at).toLocaleDateString()}</p>}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openMediaPartnerEmail(partner, { approved: true })}
+                              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-[8px] font-black uppercase tracking-wide text-emerald-800 transition hover:bg-emerald-50"
+                              title="Open the approved partnership email in Gmail"
+                            >
+                              <Icon name="mail" className="h-3.5 w-3.5" /> Email
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                    {approvedMediaPartnerRequests.length === 0 && (
+                      <div className="flex h-full flex-col items-center justify-center opacity-30">
+                        <Icon name="camera" className="mb-2 h-10 w-10" />
+                        <p className="text-center text-[10px] font-black uppercase tracking-widest">No approved partners yet</p>
+                      </div>
+                    )}
+                  </div>
+                </section>
+
                 {/* 4. PENDING COMMENTS */}
                 <div className="bg-white rounded-[2.5rem] p-8 border border-slate-100 shadow-sm flex flex-col h-[450px]">
                   <div className="flex justify-between items-center mb-6">
@@ -13128,7 +13251,18 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       </button>
                     </div>
                   </div>
-                  <p className="mb-4 text-[10px] leading-relaxed text-slate-500">Use Email to open a Gmail compose tab addressed to the requester, manually attach the matching PDF generated in Automation, and send it. Then click Approve. Selected-location approvals also download the requested location names as a .txt file.</p>
+                  <p className="mb-4 text-[10px] leading-relaxed text-slate-500">Approve generates and downloads the matching partnership PDF, then marks the request approved. Use Email to open a Gmail draft with the photography usage and attribution terms; after approval, attach the downloaded PDF and send it.</p>
+                  {photographyPartnershipGenerating && (
+                    <div className="mb-4 rounded-xl border border-emerald-100 bg-emerald-50 px-4 py-3" role="status" aria-live="polite">
+                      <div className="mb-2 flex items-center justify-between gap-3 text-[9px] font-bold text-emerald-800">
+                        <span>{photographyPartnershipProgress.phase === 'Building PDF' ? 'Building partnership PDF…' : `Preparing location covers: ${photographyPartnershipProgress.completed} of ${photographyPartnershipProgress.total}`}</span>
+                        <span>{photographyPartnershipProgress.total ? `${Math.round((photographyPartnershipProgress.completed / photographyPartnershipProgress.total) * 100)}%` : ''}</span>
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-emerald-100">
+                        <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${photographyPartnershipProgress.phase === 'Building PDF' ? 99 : photographyPartnershipProgress.total ? Math.round((photographyPartnershipProgress.completed / photographyPartnershipProgress.total) * 100) : 0}%` }} />
+                      </div>
+                    </div>
+                  )}
                   {mediaPartnerRequestsError && (
                     <div role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[10px] font-semibold text-rose-700">
                       {mediaPartnerRequestsError}
@@ -13166,6 +13300,14 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                                 className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-200 bg-white px-3.5 py-2.5 text-[9px] font-black uppercase tracking-wide text-sky-800 transition hover:bg-sky-50"
                               >
                                 <Icon name="mail" className="h-3.5 w-3.5" /> Email
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void rejectMediaPartnerRequest(request)}
+                                disabled={Boolean(mediaPartnerRequestBusyId)}
+                                className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-200 bg-white px-3.5 py-2.5 text-[9px] font-black uppercase tracking-wide text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <Icon name={busy ? 'refresh-cw' : 'x'} className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} /> Reject
                               </button>
                               <button
                                 type="button"
