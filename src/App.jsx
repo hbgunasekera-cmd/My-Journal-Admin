@@ -12188,6 +12188,16 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
 
                   <div className={SUMMARY_DIVIDER_CLASS} />
 
+                  {/* Approved Photography Partners */}
+                  <div className="flex items-center gap-1.5 cursor-help group" title="Approved photography partners">
+                    <Icon name="camera" className="w-4 h-4 text-emerald-300 group-hover:scale-110 transition-transform" />
+                    <span className="text-[11px] font-black text-white">
+                      {approvedMediaPartnerRequests.length}
+                    </span>
+                  </div>
+
+                  <div className={SUMMARY_DIVIDER_CLASS} />
+
                   {/* Pending Comments */}
                   <div className="flex items-center gap-1.5 cursor-help group" title="Pending Comments">
                     <div className="relative">
