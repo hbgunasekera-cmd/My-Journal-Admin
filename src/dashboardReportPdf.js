@@ -420,7 +420,9 @@ export const createDashboardReportPdf = ({
   videoShares = [],
   subscribers = [],
   comments = [],
-  suggestions = []
+  suggestions = [],
+  pendingPhotographyRequests = [],
+  approvedPhotographyPartners = []
 }) => {
   const pages = [];
   let operations = [];
@@ -947,7 +949,7 @@ export const createDashboardReportPdf = ({
   engagement.forEach((metric, index) => metricCard(MARGIN + index * (smallWidth + smallGap), y, smallWidth, metric[0], metric[1], metric[2]));
   y += 72;
   y = heading('Audience and work queue', MARGIN, y);
-  drawWrapped('Subscribers: ' + number(subscribers.length) + ' (' + number(activeSubscribers) + ' active, ' + number(inactiveSubscribers) + ' inactive). Pending comments: ' + number(pendingComments.length) + '. Pending location suggestions: ' + number(suggestions.length) + '.', MARGIN, y, CONTENT_WIDTH, 9, COLORS.ink, 14, 3);
+  drawWrapped('Subscribers: ' + number(subscribers.length) + ' (' + number(activeSubscribers) + ' active, ' + number(inactiveSubscribers) + ' inactive). Approved photography partners: ' + number(approvedPhotographyPartners.length) + '. Pending photography requests: ' + number(pendingPhotographyRequests.length) + '. Pending comments: ' + number(pendingComments.length) + '. Pending location suggestions: ' + number(suggestions.length) + '.', MARGIN, y, CONTENT_WIDTH, 9, COLORS.ink, 14, 4);
   y += 55;
   rect(MARGIN, y, CONTENT_WIDTH, 73, '#f7f9fc');
   text(MARGIN + 12, y + 10, 'How to read this report', 8, COLORS.navy, 'F2');
@@ -1298,6 +1300,58 @@ export const createDashboardReportPdf = ({
   const closingY = Math.min(pendingBottom + 17, PAGE_HEIGHT - 103);
   line(MARGIN, closingY, PAGE_WIDTH - MARGIN, closingY, COLORS.grid, 0.7);
   drawWrapped('Report design: summarized counts, ranked highlights, and labeled chart values are kept as selectable text for screen readers, searching, copying, and AI-assisted review. Personal subscriber details and raw comment content are excluded.', MARGIN, closingY + 10, CONTENT_WIDTH, 7.5, COLORS.muted, 11, 4);
+
+  // Partner status is a current directory snapshot, independent of the report period.
+  const isAllLocationScope = (request) => (
+    String(request.request_scope || '').toLowerCase() === 'all'
+    || (Array.isArray(request.requested_locations) && request.requested_locations.some((name) => (
+      reportSlug(name) === 'all-published-locations'
+    )))
+  );
+  const allScopeCount = approvedPhotographyPartners.filter(isAllLocationScope).length;
+  const shortText = (value, maxLength) => {
+    const clean = toAscii(value);
+    return clean.length > maxLength ? clean.slice(0, maxLength - 3) + '...' : clean;
+  };
+  const addPartnerDirectory = (records, approved) => {
+    const pageSize = 7;
+    const title = approved ? 'Active Media Partners' : 'Pending Photography Requests';
+    const color = approved ? COLORS.green : COLORS.orange;
+    for (let index = 0; index < Math.max(1, Math.ceil(records.length / pageSize)); index += 1) {
+      y = beginPage(index ? title + ' - continued' : title);
+      if (index === 0 && approved) {
+        [
+          ['Active partners', records.length, COLORS.green],
+          ['All locations', allScopeCount, COLORS.blue],
+          ['Selected locations', records.length - allScopeCount, COLORS.purple],
+          ['Pending requests', pendingPhotographyRequests.length, COLORS.orange]
+        ].forEach((metric, metricIndex) => metricCard(MARGIN + metricIndex * (cardWidth + cardGap), y, cardWidth, metric[0], metric[1], metric[2]));
+        y += 75;
+      }
+      y = heading(approved ? 'Active partner directory' : 'Pending request directory', MARGIN, y);
+      const pageRows = records.slice(index * pageSize, (index + 1) * pageSize);
+      if (!pageRows.length) {
+        drawWrapped(approved ? 'No approved media partners are currently recorded.' : 'No pending photography requests are currently recorded.', MARGIN, y + 6, CONTENT_WIDTH, 9, COLORS.muted, 13, 2);
+      }
+      pageRows.forEach((request, rowIndex) => {
+        const rowTop = y + rowIndex * 76;
+        rect(MARGIN, rowTop, CONTENT_WIDTH, 70, rowIndex % 2 ? '#f7f9fc' : '#f0f6fb');
+        rect(MARGIN, rowTop, 3, 70, color);
+        const names = Array.isArray(request.requested_locations) ? request.requested_locations : [];
+        const scope = isAllLocationScope(request) ? 'All Published Locations' : `${names.length} selected${names.length ? ': ' + names.slice(0, 3).join(', ') : ''}${names.length > 3 ? ', ...' : ''}`;
+        const dateValue = approved ? request.reviewed_at : request.created_at;
+        const date = dateValue && Number.isFinite(Date.parse(dateValue)) ? new Date(dateValue).toLocaleDateString('en-US') : 'Date unavailable';
+        drawWrapped(shortText(request.organisation || 'Unnamed organisation', 100), MARGIN + 11, rowTop + 5, CONTENT_WIDTH - 22, 10, COLORS.navy, 11, 1);
+        text(MARGIN + 11, rowTop + 19, (approved ? 'APPROVED' : 'PENDING') + '  |  ' + date, 7, color, 'F2');
+        drawWrapped('Website: ' + shortText(request.publication_url || 'Not provided', 84), MARGIN + 11, rowTop + 31, CONTENT_WIDTH - 22, 7.5, COLORS.ink, 10, 1);
+        drawWrapped('Scope: ' + shortText(scope, 100), MARGIN + 11, rowTop + 44, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 10, 1);
+        drawWrapped('Intended use: ' + shortText(request.intended_use || 'Not provided', 100), MARGIN + 11, rowTop + 57, CONTENT_WIDTH - 22, 7.5, COLORS.muted, 10, 1);
+      });
+      drawWrapped('Current status snapshot; partner contact emails are omitted.', MARGIN, PAGE_HEIGHT - 57, CONTENT_WIDTH, 7, COLORS.muted, 10, 1);
+    }
+  };
+  addPartnerDirectory(approvedPhotographyPartners, true);
+  if (pendingPhotographyRequests.length) addPartnerDirectory(pendingPhotographyRequests, false);
 
   pages.push(operations.join('\n'));
   pages.forEach((page, index) => {

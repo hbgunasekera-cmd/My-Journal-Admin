@@ -6135,21 +6135,30 @@ const REFRESH_INTERVAL_SECONDS = 600;
     }
   }, [fetchAllRecords]);
 
+  const fetchMediaPartnerRequests = React.useCallback(async () => {
+    const response = await fetch('/api/media-partner-requests', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `Request list returned HTTP ${response.status}.`);
+    if (!Array.isArray(payload.requests) || !Array.isArray(payload.approvedPartners)) {
+      throw new Error('The photography partner list returned an unexpected response.');
+    }
+    return {
+      requests: payload.requests.filter((request) => request?.status === false),
+      approvedPartners: payload.approvedPartners.filter((request) => request?.status === true)
+    };
+  }, []);
+
   const loadPendingMediaPartnerRequests = React.useCallback(async () => {
     setMediaPartnerRequestsLoading(true);
     setMediaPartnerRequestsError('');
     try {
-      const response = await fetch('/api/media-partner-requests', {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store'
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Request list returned HTTP ${response.status}.`);
-      const requests = Array.isArray(payload.requests) ? payload.requests : [];
-      const approvedPartners = Array.isArray(payload.approvedPartners) ? payload.approvedPartners : [];
-      setMediaPartnerRequests(requests.filter((request) => request?.status === false));
-      setApprovedMediaPartnerRequests(approvedPartners.filter((request) => request?.status === true));
+      const { requests, approvedPartners } = await fetchMediaPartnerRequests();
+      setMediaPartnerRequests(requests);
+      setApprovedMediaPartnerRequests(approvedPartners);
       return requests;
     } catch (error) {
       setMediaPartnerRequestsError(error.message || 'Could not load photography access requests.');
@@ -6162,7 +6171,7 @@ const REFRESH_INTERVAL_SECONDS = 600;
     } finally {
       setMediaPartnerRequestsLoading(false);
     }
-  }, []);
+  }, [fetchMediaPartnerRequests]);
 
   /**
    * Synchronizes all application data from Supabase.
@@ -9557,6 +9566,17 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         };
       });
 
+      // Read the current partner directory when exporting, rather than relying on
+      // a possibly stale or failed Dashboard refresh.
+      let partnerDirectory;
+      try {
+        partnerDirectory = await fetchMediaPartnerRequests();
+      } catch (error) {
+        throw new Error(`Could not load media partners for the report: ${error.message || 'Please refresh and retry.'}`);
+      }
+      setMediaPartnerRequests(partnerDirectory.requests);
+      setApprovedMediaPartnerRequests(partnerDirectory.approvedPartners);
+
       const blob = createDashboardReportPdf({
         reportLabel,
         periodType: dashboardReportPeriod,
@@ -9569,7 +9589,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         videoShares: filterByPeriod(videoSharesData),
         subscribers: filterByPeriod(subscribersData, 'subscribed_at'),
         comments: filterByPeriod(allComments),
-        suggestions: filterByPeriod(pendingApprovals)
+        suggestions: filterByPeriod(pendingApprovals),
+        pendingPhotographyRequests: partnerDirectory.requests,
+        approvedPhotographyPartners: partnerDirectory.approvedPartners
       });
       const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');

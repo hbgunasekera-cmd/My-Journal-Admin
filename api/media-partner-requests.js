@@ -6,6 +6,23 @@ import { withApiErrorLogging } from '../server/error-logger.js';
 const TABLE = 'media_partner_requests';
 const REQUEST_COLUMNS = 'id,created_at,organisation,contact_email,publication_url,request_scope,requested_locations,intended_use,additional_message,status,reviewed_at,reviewed_by';
 
+async function fetchRequestsByStatus(supabase, status) {
+  const pageSize = 500;
+  const requests = [];
+  const dateColumn = status ? 'reviewed_at' : 'created_at';
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase.from(TABLE)
+      .select(REQUEST_COLUMNS)
+      .eq('status', status)
+      .order(dateColumn, { ascending: false, nullsFirst: false })
+      .order('id', { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    requests.push(...(data || []));
+    if (!data || data.length < pageSize) return requests;
+  }
+}
+
 async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET' && req.method !== 'POST') {
@@ -20,13 +37,11 @@ async function handler(req, res) {
   if (!supabase) return res.status(503).json({ error: 'Server-side Supabase credentials are not configured.' });
 
   if (req.method === 'GET') {
-    const [pendingResult, approvedResult] = await Promise.all([
-      supabase.from(TABLE).select(REQUEST_COLUMNS).eq('status', false).order('created_at', { ascending: false }).limit(300),
-      supabase.from(TABLE).select(REQUEST_COLUMNS).eq('status', true).order('reviewed_at', { ascending: false, nullsFirst: false }).limit(300)
+    const [requests, approvedPartners] = await Promise.all([
+      fetchRequestsByStatus(supabase, false),
+      fetchRequestsByStatus(supabase, true)
     ]);
-    if (pendingResult.error) throw pendingResult.error;
-    if (approvedResult.error) throw approvedResult.error;
-    return res.status(200).json({ requests: pendingResult.data || [], approvedPartners: approvedResult.data || [] });
+    return res.status(200).json({ requests, approvedPartners });
   }
 
   const action = String(req.body?.action || 'approve').trim().toLowerCase();
