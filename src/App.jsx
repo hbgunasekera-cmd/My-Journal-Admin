@@ -2252,6 +2252,8 @@ function App() {
   const [videoSharesData, setVideoSharesData] = useState([]);
   const [mediaPartnerRequests, setMediaPartnerRequests] = useState([]);
   const [approvedMediaPartnerRequests, setApprovedMediaPartnerRequests] = useState([]);
+  const [partnerGalleryNotification, setPartnerGalleryNotification] = useState(null);
+  const partnerGalleryNotifiedPlaceIdsRef = useRef(new Set());
   const [mediaPartnerRequestsLoading, setMediaPartnerRequestsLoading] = useState(false);
   const [mediaPartnerRequestsError, setMediaPartnerRequestsError] = useState('');
   const [mediaPartnerRequestBusyId, setMediaPartnerRequestBusyId] = useState(null);
@@ -7873,6 +7875,9 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       }
 
       const saved = await saveArticleToDatabase(place, aiJson, { articleOnly });
+      if (saved && !articleOnly && String(place.status || '').trim().toLowerCase() === 'pending') {
+        await preparePublishedGalleryPartnerDrafts({ ...place, slug: generateCleanSlug(place.place_name), status: 'done' });
+      }
       if (saved && generationMode === 'ai_only_fallback' && !quiet) {
         triggerToast('Article saved with AI-only fallback. It was not web fact-checked.');
       }
@@ -10275,6 +10280,79 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       triggerToast(error.message || 'Could not approve this photography request.');
     } finally {
       setMediaPartnerRequestBusyId(null);
+    }
+  };
+
+  const buildPublishedGalleryPartnerDraft = (partner, place) => {
+    const locationName = String(place.place_name || 'New destination').trim();
+    const galleryUrl = `${generateGalleryLink(place.slug || locationName, 'media-partnership')}&utm_medium=partner-referral`;
+    const addressee = String(partner.organisation || partner.publication_url || 'Partner').trim();
+    const params = new URLSearchParams({
+      view: 'cm',
+      fs: '1',
+      authuser: 'my.journal.view@gmail.com',
+      to: String(partner.contact_email || '').trim(),
+      su: `New My Journal photography gallery: ${locationName}`,
+      body: `Hello ${addressee},\n\nA new My Journal destination gallery is available under your approved access to all published locations.\n\n${locationName}\n${galleryUrl}\n\nPhotography usage & attribution\n\nMy Journal is an independent travel journal, not a stock-photo platform. Public galleries are previews; use is limited to the website and purpose approved in writing. Copyright remains with its owner, and only photographs My Journal owns are offered for approved use.\n\nCredit each approved photograph as “Photography by My Journal” and link to the relevant destination gallery. Permission is non-exclusive unless separately agreed. Do not resell, redistribute, sublicense, upload to stock libraries, remove credit, or use photographs in unrelated advertising. Cropping and resizing are acceptable only if credit stays visible and the photograph’s meaning is preserved.\n\nPublication: ${partner.publication_url || 'Not provided'}\n\nRegards,\nMy Journal Partnerships\nmy.journal.view@gmail.com`
+    });
+    return {
+      id: String(partner.id || partner.contact_email),
+      name: addressee,
+      email: String(partner.contact_email || '').trim(),
+      url: `https://mail.google.com/mail/?${params.toString()}`,
+      opened: false
+    };
+  };
+
+  const openPublishedGalleryPartnerDraft = (draft) => {
+    try {
+      const tab = window.open('about:blank', '_blank');
+      if (!tab) return false;
+      tab.opener = null;
+      tab.location.replace(draft.url);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const preparePublishedGalleryPartnerDrafts = async (place) => {
+    const placeKey = String(place.id || place.slug || place.place_name);
+    if (partnerGalleryNotifiedPlaceIdsRef.current.has(placeKey)) return;
+    setPartnerGalleryNotification({ place, status: 'loading', drafts: [] });
+    try {
+      const { approvedPartners } = await fetchMediaPartnerRequests();
+      const seenEmails = new Set();
+      let missingEmails = 0;
+      const drafts = [];
+      approvedPartners.forEach((partner) => {
+        const names = Array.isArray(partner.requested_locations) ? partner.requested_locations : [];
+        const allLocations = names.some((name) => generateCleanSlug(name) === 'all-published-locations');
+        if (!allLocations) return;
+        const email = String(partner.contact_email || '').trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          missingEmails += 1;
+          return;
+        }
+        if (seenEmails.has(email)) return;
+        seenEmails.add(email);
+        const draft = buildPublishedGalleryPartnerDraft(partner, place);
+        draft.opened = openPublishedGalleryPartnerDraft(draft);
+        drafts.push(draft);
+      });
+      partnerGalleryNotifiedPlaceIdsRef.current.add(placeKey);
+      if (!drafts.length && !missingEmails) {
+        setPartnerGalleryNotification(null);
+        return;
+      }
+      setPartnerGalleryNotification({ place, status: 'ready', drafts, missingEmails });
+    } catch (error) {
+      logClientError(error, {
+        errorType: 'Published gallery partner drafts',
+        source: '/api/media-partner-requests',
+        context: { task: 'media-partnership-requests', action: 'prepare-gallery-drafts', location_id: placeKey }
+      });
+      setPartnerGalleryNotification({ place, status: 'error', drafts: [], error: error.message || 'Could not load approved partners.' });
     }
   };
 
@@ -13373,6 +13451,57 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             </div>
           );
         })()}
+
+      {partnerGalleryNotification && (
+        <div className="fixed inset-0 z-[10001] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+          <section role="dialog" aria-modal="true" aria-labelledby="partner-gallery-drafts-title" className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-3xl border border-emerald-100 bg-white p-6 shadow-2xl">
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-widest text-emerald-700">Photography partnerships</p>
+                <h2 id="partner-gallery-drafts-title" className="mt-1 text-lg font-black text-slate-900">New gallery drafts</h2>
+                <p className="mt-1 text-xs text-slate-500">{partnerGalleryNotification.place.place_name} was published. Review and send each Gmail draft manually.</p>
+              </div>
+              <button type="button" onClick={() => setPartnerGalleryNotification(null)} aria-label="Close partner drafts" className="rounded-xl p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><Icon name="x" className="h-4 w-4" /></button>
+            </div>
+            {partnerGalleryNotification.status === 'loading' && <p role="status" className="py-4 text-sm text-slate-600">Loading approved all-location partners…</p>}
+            {partnerGalleryNotification.status === 'error' && (
+              <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+                <p>{partnerGalleryNotification.error}</p>
+                <button type="button" onClick={() => void preparePublishedGalleryPartnerDrafts(partnerGalleryNotification.place)} className="mt-3 rounded-lg bg-rose-700 px-3 py-2 text-xs font-bold text-white">Retry loading partners</button>
+              </div>
+            )}
+            {partnerGalleryNotification.status === 'ready' && (
+              <>
+                <p className="mb-3 text-xs text-slate-500">Gmail tabs open automatically when permitted. Use Open Gmail for any tabs blocked by the browser.</p>
+                <div className="min-h-0 space-y-2 overflow-y-auto pr-1">
+                  {partnerGalleryNotification.drafts.map((draft) => (
+                    <div key={draft.email} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-bold text-slate-800">{draft.name}</p>
+                        <p className="truncate text-xs text-slate-500">{draft.email}</p>
+                      </div>
+                      <button type="button" onClick={() => {
+                        const opened = openPublishedGalleryPartnerDraft(draft);
+                        if (!opened) {
+                          triggerToast('Allow pop-ups to open the Gmail draft.');
+                          return;
+                        }
+                        setPartnerGalleryNotification((current) => current && ({ ...current, drafts: current.drafts.map((item) => item.email === draft.email ? { ...item, opened: true } : item) }));
+                      }} className="shrink-0 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50">
+                        {draft.opened ? 'Reopen Gmail' : 'Open Gmail'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                {partnerGalleryNotification.missingEmails > 0 && <p className="mt-3 text-xs text-amber-700">{partnerGalleryNotification.missingEmails} approved request(s) had no usable contact email.</p>}
+              </>
+            )}
+            <div className="mt-4 flex justify-end">
+              <button type="button" onClick={() => setPartnerGalleryNotification(null)} className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white">Close</button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {activeTab === 'dashboard' && dashboardReportOpen && (
         <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
