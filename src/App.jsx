@@ -175,6 +175,13 @@ const buildWatermarkedMyJournalCoverImageUrl = (place) => {
   proxyUrl.searchParams.set('watermark', '1');
   return proxyUrl.href;
 };
+const buildPublicEmailCoverImageUrl = (place) => {
+  const sourceUrl = buildMyJournalCoverImageUrl(place);
+  if (!sourceUrl) return '';
+  const imageUrl = new URL(sourceUrl);
+  imageUrl.searchParams.set('wm', '5');
+  return imageUrl.href;
+};
 
 // --- Drag and Drop Engine ---
 import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
@@ -8556,7 +8563,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       // direct access to a Google Photos or Supabase Storage URL.
       let emailCoverImageUrl = '';
       if (locationData.cover_photo_url) {
-        emailCoverImageUrl = buildWatermarkedMyJournalCoverImageUrl(locationData);
+        emailCoverImageUrl = buildPublicEmailCoverImageUrl(locationData);
       }
 
       const locationName = locationData.place_name || 'Remote Target Location';
@@ -10293,7 +10300,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       const base = generateGalleryLink(place.slug || locationName);
       return `${base}/photo-${String(index + 1).padStart(2, '0')}.jpg?render=image&wm=5&utm_source=media-partnership&utm_medium=partner-referral`;
     });
-    const coverUrl = buildWatermarkedMyJournalCoverImageUrl(place);
+    const coverUrl = buildPublicEmailCoverImageUrl(place);
     const usage = 'Copyright remains with its owner. Use only photographs and purposes approved in writing for your publication. Credit each photograph as “Photography by My Journal” and link to the relevant destination gallery. Permission is non-exclusive unless separately agreed. Do not resell, redistribute, sublicense, upload to stock libraries, remove credit, or use photographs in unrelated advertising. Crop or resize only while keeping credit visible and the photograph’s meaning intact.';
     const instructions = 'Open the destination gallery, choose Copy links to download the individual photo links, and use those links to embed the approved photographs on your website.';
     const body = `Hello ${addressee},\n\nA new My Journal gallery is available under your approved access to all published locations.\n\n${locationName}\n${galleryUrl}\n\nPhotography usage & attribution\n\n${usage}\n\nEmbedding instructions\n${instructions}\n\nIndividual photo links\n${photoLinks.join('\n') || 'Open the gallery to view available photos.'}\n\nRegards,\nMy Journal Partnerships`;
