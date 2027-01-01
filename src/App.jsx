@@ -10287,18 +10287,32 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
     const locationName = String(place.place_name || 'New destination').trim();
     const galleryUrl = `${generateGalleryLink(place.slug || locationName, 'media-partnership')}&utm_medium=partner-referral`;
     const addressee = String(partner.organisation || partner.publication_url || 'Partner').trim();
+    const email = String(partner.contact_email || '').trim();
+    const subject = `New My Journal photography gallery: ${locationName}`;
+    const photoLinks = getLocationPhotoAssets(place).map((_, index) => {
+      const base = generateGalleryLink(place.slug || locationName);
+      return `${base}/photo-${String(index + 1).padStart(2, '0')}.jpg?render=image&wm=5&utm_source=media-partnership&utm_medium=partner-referral`;
+    });
+    const coverUrl = buildWatermarkedMyJournalCoverImageUrl(place);
+    const usage = 'Copyright remains with its owner. Use only photographs and purposes approved in writing for your publication. Credit each photograph as “Photography by My Journal” and link to the relevant destination gallery. Permission is non-exclusive unless separately agreed. Do not resell, redistribute, sublicense, upload to stock libraries, remove credit, or use photographs in unrelated advertising. Crop or resize only while keeping credit visible and the photograph’s meaning intact.';
+    const instructions = 'Open the destination gallery, choose Copy links to download the individual photo links, and use those links to embed the approved photographs on your website.';
+    const body = `Hello ${addressee},\n\nA new My Journal gallery is available under your approved access to all published locations.\n\n${locationName}\n${galleryUrl}\n\nPhotography usage & attribution\n\n${usage}\n\nEmbedding instructions\n${instructions}\n\nIndividual photo links\n${photoLinks.join('\n') || 'Open the gallery to view available photos.'}\n\nRegards,\nMy Journal Partnerships`;
+    const html = `<!doctype html><html><body style="margin:0;background:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#243447"><div style="max-width:600px;margin:0 auto;padding:24px;background:#ffffff"><p style="color:#087f6d;font-size:12px;font-weight:bold;letter-spacing:1px">MY JOURNAL PARTNERSHIPS</p><p>Hello ${escapeHtml(addressee)},</p><h1 style="color:#17324d;font-size:25px">New gallery · ${escapeHtml(locationName)}</h1><p>Your approved access to all published locations includes this new destination gallery.</p>${coverUrl ? `<a href="${escapeHtml(galleryUrl)}"><img src="${escapeHtml(coverUrl)}" alt="${escapeHtml(locationName)}" width="550" style="display:block;width:100%;height:auto;border:0"></a>` : ''}<p><a href="${escapeHtml(galleryUrl)}" style="color:#087f6d;font-weight:bold">View ${escapeHtml(locationName)} gallery</a></p><p style="font-size:12px;word-break:break-all">${escapeHtml(galleryUrl)}</p><h2 style="color:#17324d;font-size:18px">Photography usage &amp; attribution</h2><p style="line-height:1.6">${escapeHtml(usage)}</p><h2 style="color:#17324d;font-size:18px">Embedding instructions</h2><p style="line-height:1.6">${escapeHtml(instructions)}</p>${photoLinks.length ? `<h2 style="color:#17324d;font-size:18px">Individual photographs</h2><div>${photoLinks.map((url, index) => `<div style="margin:12px 0"><a href="${escapeHtml(url)}"><img src="${escapeHtml(url)}" alt="${escapeHtml(locationName)} photo ${index + 1}" width="160" style="display:block;width:160px;height:auto;border:0">Photo ${index + 1} link</a></div>`).join('')}</div>` : ''}<p>Regards,<br>My Journal Partnerships</p></div></body></html>`;
     const params = new URLSearchParams({
       view: 'cm',
       fs: '1',
       authuser: 'my.journal.view@gmail.com',
-      to: String(partner.contact_email || '').trim(),
-      su: `New My Journal photography gallery: ${locationName}`,
-      body: `Hello ${addressee},\n\nA new My Journal destination gallery is available under your approved access to all published locations.\n\n${locationName}\n${galleryUrl}\n\nPhotography usage & attribution\n\nMy Journal is an independent travel journal, not a stock-photo platform. Public galleries are previews; use is limited to the website and purpose approved in writing. Copyright remains with its owner, and only photographs My Journal owns are offered for approved use.\n\nCredit each approved photograph as “Photography by My Journal” and link to the relevant destination gallery. Permission is non-exclusive unless separately agreed. Do not resell, redistribute, sublicense, upload to stock libraries, remove credit, or use photographs in unrelated advertising. Cropping and resizing are acceptable only if credit stays visible and the photograph’s meaning is preserved.\n\nPublication: ${partner.publication_url || 'Not provided'}\n\nRegards,\nMy Journal Partnerships\nmy.journal.view@gmail.com`
+      to: email,
+      su: subject,
+      body
     });
     return {
       id: String(partner.id || partner.contact_email),
       name: addressee,
-      email: String(partner.contact_email || '').trim(),
+      email,
+      subject,
+      html,
+      body,
       url: `https://mail.google.com/mail/?${params.toString()}`,
       opened: false
     };
@@ -10313,6 +10327,18 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
       return true;
     } catch {
       return false;
+    }
+  };
+
+  const copyPublishedGalleryPartnerHtml = async (draft) => {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([draft.html], { type: 'text/html' }),
+        'text/plain': new Blob([draft.body], { type: 'text/plain' })
+      })]);
+      triggerToast('Formatted email copied. Paste it into the Gmail draft body.');
+    } catch {
+      triggerToast('This browser could not copy formatted email. The Gmail draft contains the links and instructions.');
     }
   };
 
@@ -10336,14 +10362,33 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
         }
         if (seenEmails.has(email)) return;
         seenEmails.add(email);
-        const draft = buildPublishedGalleryPartnerDraft(partner, place);
-        draft.opened = openPublishedGalleryPartnerDraft(draft);
-        drafts.push(draft);
+        drafts.push(buildPublishedGalleryPartnerDraft(partner, place));
       });
       partnerGalleryNotifiedPlaceIdsRef.current.add(placeKey);
       if (!drafts.length && !missingEmails) {
         setPartnerGalleryNotification(null);
         return;
+      }
+      for (const draft of drafts) {
+        try {
+          const response = await fetch('/api/send-email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ emailPayload: [{ to: [draft.email], subject: draft.subject, html: draft.html }] })
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok || !result.success) throw new Error(result.error || `Email delivery returned HTTP ${response.status}.`);
+          draft.delivery = 'sent';
+        } catch (error) {
+          draft.delivery = 'fallback';
+          draft.deliveryError = error.message || 'Email delivery could not be confirmed.';
+          draft.opened = openPublishedGalleryPartnerDraft(draft);
+          logClientError(error, {
+            errorType: 'Published gallery partner email',
+            source: '/api/send-email',
+            context: { task: 'media-partnership-requests', action: 'send-gallery-email', location_id: placeKey, partner_id: draft.id }
+          });
+        }
       }
       setPartnerGalleryNotification({ place, status: 'ready', drafts, missingEmails });
     } catch (error) {
@@ -13458,12 +13503,12 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             <div className="mb-4 flex items-start justify-between gap-4">
               <div>
                 <p className="text-[10px] font-black uppercase tracking-widest text-emerald-700">Photography partnerships</p>
-                <h2 id="partner-gallery-drafts-title" className="mt-1 text-lg font-black text-slate-900">New gallery drafts</h2>
-                <p className="mt-1 text-xs text-slate-500">{partnerGalleryNotification.place.place_name} was published. Review and send each Gmail draft manually.</p>
+                <h2 id="partner-gallery-drafts-title" className="mt-1 text-lg font-black text-slate-900">Gallery partner emails</h2>
+                <p className="mt-1 text-xs text-slate-500">{partnerGalleryNotification.place.place_name} was published. Review delivery and any Gmail drafts below.</p>
               </div>
               <button type="button" onClick={() => setPartnerGalleryNotification(null)} aria-label="Close partner drafts" className="rounded-xl p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><Icon name="x" className="h-4 w-4" /></button>
             </div>
-            {partnerGalleryNotification.status === 'loading' && <p role="status" className="py-4 text-sm text-slate-600">Loading approved all-location partners…</p>}
+            {partnerGalleryNotification.status === 'loading' && <p role="status" className="py-4 text-sm text-slate-600">Preparing and sending approved partner emails…</p>}
             {partnerGalleryNotification.status === 'error' && (
               <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
                 <p>{partnerGalleryNotification.error}</p>
@@ -13472,7 +13517,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
             )}
             {partnerGalleryNotification.status === 'ready' && (
               <>
-                <p className="mb-3 text-xs text-slate-500">Gmail tabs open automatically when permitted. Use Open Gmail for any tabs blocked by the browser.</p>
+                <p className="mb-3 text-xs text-slate-500">Gmail opens for failed deliveries when permitted. Check delivery before sending a fallback draft, since a timeout can leave delivery uncertain. Copy the formatted email and paste it into Gmail to include images.</p>
                 <div className="min-h-0 space-y-2 overflow-y-auto pr-1">
                   {partnerGalleryNotification.drafts.map((draft) => (
                     <div key={draft.email} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
@@ -13480,6 +13525,7 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                         <p className="truncate text-sm font-bold text-slate-800">{draft.name}</p>
                         <p className="truncate text-xs text-slate-500">{draft.email}</p>
                       </div>
+                      {draft.delivery === 'sent' ? <span className="shrink-0 text-xs font-bold text-emerald-700">Sent via Resend</span> : <div className="flex shrink-0 flex-col gap-1">
                       <button type="button" onClick={() => {
                         const opened = openPublishedGalleryPartnerDraft(draft);
                         if (!opened) {
@@ -13490,6 +13536,8 @@ Return JSON only: {"value_m": positive number, "basis": "AI estimate"}.`;
                       }} className="shrink-0 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50">
                         {draft.opened ? 'Reopen Gmail' : 'Open Gmail'}
                       </button>
+                      <button type="button" onClick={() => void copyPublishedGalleryPartnerHtml(draft)} className="rounded-lg px-2 py-1 text-xs font-bold text-emerald-700 hover:bg-emerald-50">Copy formatted email</button>
+                      </div>}
                     </div>
                   ))}
                 </div>
